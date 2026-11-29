@@ -127,6 +127,10 @@ enum GridOverlay {
             context.fill(line.offsetBy(dx: 0, dy: 0.5))
         }
 
+        context.restoreGState()
+
+        // Cell names, so an action can address a cell. The active cell is drawn
+        // after them and stays readable.
         let fontSize = max(7, min(10, min(cellWidth, cellHeight) * 0.22))
         let font = CTFontCreateWithName("Menlo" as CFString, fontSize, nil)
         for row in 0..<grid.rows {
@@ -152,7 +156,6 @@ enum GridOverlay {
                 )
             }
         }
-
         // Edge labels repeat the names outside the page body's busiest area.
         let edgeFont = CTFontCreateWithName("Menlo-Bold" as CFString, max(8, fontSize), nil)
         for column in 0..<grid.columns {
@@ -180,11 +183,10 @@ enum GridOverlay {
                 stroke: CGColor(gray: 0, alpha: 0.8)
             )
         }
-        context.restoreGState()
 
-        // Drawn last so the marker and its cell name sit above the grid.
+        // Drawn last so the active cell sits above the grid.
         if let pointer {
-            drawPointer(
+            drawActiveCell(
                 pointer,
                 grid: grid,
                 context: context,
@@ -193,48 +195,46 @@ enum GridOverlay {
         }
     }
 
-    /// The pointer marker: a crimson crosshair with a dot and the cell name, so
-    /// the model can see where the last batch left the pointer and how far it
-    /// sits from the edge of a control.
-    private static func drawPointer(
+    /// The pointer is drawn as the cell it is in: a washed fill and a bright
+    /// border over that cell, with a dot at the exact point inside it. The cell
+    /// carries the coarse position the model moves by; the dot shows a nudge
+    /// that is finer than a cell.
+    private static func drawActiveCell(
         _ point: CGPoint,
         grid: GridDescriptor,
         context: CGContext,
         canvasHeight: CGFloat
     ) {
-        let arm: CGFloat = 11
-        let colour = CGColor(red: 0.86, green: 0.10, blue: 0.26, alpha: 1)
-        let halo = CGColor(gray: 1, alpha: 0.9)
-        let centreY = canvasHeight - point.y
-        context.saveGState()
-        context.setLineCap(.round)
-        for pass in 0..<2 {
-            context.setStrokeColor(pass == 0 ? halo : colour)
-            context.setLineWidth(pass == 0 ? 4 : 1.4)
-            context.move(to: CGPoint(x: point.x - arm, y: centreY))
-            context.addLine(to: CGPoint(x: point.x + arm, y: centreY))
-            context.move(to: CGPoint(x: point.x, y: centreY - arm))
-            context.addLine(to: CGPoint(x: point.x, y: centreY + arm))
-            context.strokePath()
-        }
-        context.setFillColor(colour)
-        context.fillEllipse(
-            in: CGRect(x: point.x - 3, y: centreY - 3, width: 6, height: 6))
-        context.restoreGState()
-
-        let label = grid.cellLabel(for: point) ?? ""
-        guard !label.isEmpty else { return }
-        let fontSize = max(9, min(12, grid.cellWidth * 0.2))
-        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
-        drawText(
-            label,
-            at: CGPoint(x: point.x + arm + 3, y: point.y + arm - fontSize),
-            context: context,
-            canvasHeight: canvasHeight,
-            font: font,
-            fill: CGColor(gray: 1, alpha: 0.98),
-            stroke: colour
+        let column = Int((point.x - grid.origin.minX) / grid.cellWidth)
+        let row = Int((point.y - grid.origin.minY) / grid.cellHeight)
+        guard column >= 0, column < grid.columns, row >= 0, row < grid.rows else { return }
+        let cell = CGRect(
+            x: grid.origin.minX + CGFloat(column) * grid.cellWidth,
+            y: grid.origin.minY + CGFloat(row) * grid.cellHeight,
+            width: grid.cellWidth,
+            height: grid.cellHeight
         )
+        // CoreGraphics draws from the bottom-left; the grid is measured from the
+        // top-left.
+        let box = CGRect(
+            x: cell.minX,
+            y: canvasHeight - cell.maxY,
+            width: cell.width,
+            height: cell.height
+        )
+        context.saveGState()
+        context.setFillColor(CGColor(red: 0.86, green: 0.10, blue: 0.26, alpha: 0.18))
+        context.fill(box)
+        context.setStrokeColor(CGColor(red: 0.86, green: 0.10, blue: 0.26, alpha: 1))
+        context.setLineWidth(2)
+        context.stroke(box.insetBy(dx: 1, dy: 1))
+
+        let dotY = canvasHeight - point.y
+        context.setFillColor(CGColor(gray: 1, alpha: 0.9))
+        context.fillEllipse(in: CGRect(x: point.x - 5, y: dotY - 5, width: 10, height: 10))
+        context.setFillColor(CGColor(red: 0.86, green: 0.10, blue: 0.26, alpha: 1))
+        context.fillEllipse(in: CGRect(x: point.x - 3, y: dotY - 3, width: 6, height: 6))
+        context.restoreGState()
     }
 
     private static func drawText(

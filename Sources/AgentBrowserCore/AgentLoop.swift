@@ -165,6 +165,9 @@ final class AgentLoop: @unchecked Sendable {
                     tools: BrowserPrompt.tools,
                     thinking: retriedWithoutThinking ? false : nil
                 )
+                AgentLog.write(
+                    "model turn prompt=\(reply.promptTokens) cached=\(reply.cachedPromptTokens) generated=\(reply.generationTokens) reused=\(reply.reusedSession) first=\(String(format: "%.1f", reply.timeToFirstToken ?? 0))s total=\(String(format: "%.1f", reply.generationTime))s"
+                )
             } catch {
                 finish(status: .stopped, reply: "The model failed: \(error.localizedDescription)")
                 return
@@ -303,6 +306,7 @@ final class AgentLoop: @unchecked Sendable {
         let arguments = call.function.arguments.mapValues { $0.anyValue }
         switch call.function.name {
         case "act":
+            observe()
             let note = arguments["note"] as? String ?? ""
             let actions = ActionParser.parse(arguments: arguments)
             if actions.isEmpty {
@@ -342,8 +346,14 @@ final class AgentLoop: @unchecked Sendable {
                 lines.append(contentsOf: ActionPlayer.apply(actions, grid: captureService.grid, pointer: captureService.pointer, engine: engine))
                 capture = await captureService.captureAfterActions(step: step)
             }
-            if let focus = focusLine() {
-                lines.append(focus)
+            let typedKeys = actions.contains { action in
+                switch action {
+                case .type, .key: return true
+                default: return false
+                }
+            }
+            if let observation = observationLine(typedKeys: typedKeys) {
+                lines.append(observation)
             }
             let result = "\(lines.joined(separator: "\n"))\n\(capture?.caption ?? "settled")\nA capture follows."
             return ToolOutcome(resultText: result, resultLines: lines, capture: capture, note: note)
@@ -369,21 +379,56 @@ final class AgentLoop: @unchecked Sendable {
         }
     }
 
-    /// What has focus after a batch. Typing goes to the focused element, so a
-    /// batch that clicked nothing and typed anyway shows up here as focus none,
-    /// which is the observation that stops a run reporting work it did not do.
-    private func focusLine() -> String? {
+    /// Installs the page-side observer that records what a press landed on and
+    /// what has focus. The engine implements neither `document.activeElement`
+    /// nor `:focus`, so the harness records the events the page receives rather
+    /// than asking the page about its state. The press resets each batch; the
+    /// focus carries across batches because focus does.
+    private func observe() {
         let script = """
         (() => {
-          const active = document.activeElement;
-          if (!active || active === document.body || active === document.documentElement) {
-            return "focus none";
+          if (!window.__agentBrowserObservation) {
+            window.__agentBrowserObservation = { press: null, focus: null };
+            const name = (target) => {
+              let element = target;
+              while (element && element.nodeType !== 1) element = element.parentNode;
+              if (!element) return null;
+              const tag = element.tagName ? element.tagName.toLowerCase() : "element";
+              return element.id ? tag + "#" + element.id : tag;
+            };
+            document.addEventListener("pointerdown", (event) => {
+              window.__agentBrowserObservation.press = name(event.target);
+            }, true);
+            document.addEventListener("focusin", (event) => {
+              window.__agentBrowserObservation.focus = name(event.target);
+            }, true);
           }
-          const name = active.id ? active.localName + "#" + active.id : active.localName;
-          const value = typeof active.value === "string" ? active.value : null;
-          if (value === null) return "focus " + name;
-          const shown = value.length > 40 ? value.slice(0, 40) + "…" : value;
-          return "focus " + name + " value " + JSON.stringify(shown);
+          window.__agentBrowserObservation.press = null;
+          return "ready";
+        })()
+        """
+        _ = engine.evaluate(script)
+    }
+
+    /// What the batch's presses hit and what has focus after it — the page's
+    /// own account, which is the only one this engine can give.
+    private func observationLine(typedKeys: Bool) -> String? {
+        let script = """
+        (() => {
+          const observation = window.__agentBrowserObservation || {};
+          let text = "press " + (observation.press || "none");
+          text += ", focus " + (observation.focus || "none");
+          if (\(typedKeys ? "true" : "false") && !observation.focus) {
+            text += " (the keys went nowhere)";
+          }
+          const hash = observation.focus ? observation.focus.indexOf("#") : -1;
+          if (hash > 0) {
+            const element = document.getElementById(observation.focus.slice(hash + 1));
+            if (element && typeof element.value === "string" && element.value.length > 0) {
+              text += " value " + JSON.stringify(element.value.slice(0, 40));
+            }
+          }
+          return text;
         })()
         """
         return engine.evaluate(script) as? String
@@ -479,6 +524,8 @@ final class AgentLoop: @unchecked Sendable {
             record.finalReply = reply
             record.lastURL = engine.url
         }
+        let runtime = self.runtime
+        Task { await runtime.endSession() }
         let state = self.state
         onFinished?(state)
         if notify {

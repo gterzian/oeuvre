@@ -18,6 +18,8 @@ public struct ModelReply: @unchecked Sendable {
     public var timeToFirstToken: TimeInterval?
     public var generationTime: TimeInterval
     public var stopped: Bool
+    /// Whether this turn reused the task's session, and so its KV cache.
+    public var reusedSession: Bool
 
     public var tokensPerSecond: Double {
         guard generationTime > 0 else { return 0 }
@@ -70,6 +72,44 @@ public actor ModelRuntime {
     private var loadedAdapterID: String?
     private var loadedAdapter: (any ModelAdapter)?
 
+    /// The session of the task in flight. A `ChatSession` owns the KV cache, so
+    /// reusing one across the turns of a task means each turn prefills only the
+    /// messages it adds instead of the whole window again.
+    private var taskSession: TaskSession?
+    private let sessionLock = NSLock()
+
+    private final class TaskSession {
+        let session: ChatSession
+        let systemPrompt: String
+        let thinking: Bool
+        let toolSignature: Int
+        /// Fingerprints of the messages the session has been given. The model's
+        /// own assistant turns are not part of it: the session appends those
+        /// itself, and its rendering of them need not match the transcript.
+        var sent: [MessageFingerprint]
+
+        init(
+            session: ChatSession,
+            systemPrompt: String,
+            thinking: Bool,
+            toolSignature: Int,
+            sent: [MessageFingerprint]
+        ) {
+            self.session = session
+            self.systemPrompt = systemPrompt
+            self.thinking = thinking
+            self.toolSignature = toolSignature
+            self.sent = sent
+        }
+    }
+
+    /// What makes two messages the same as far as the cache is concerned.
+    private struct MessageFingerprint: Equatable {
+        var role: String
+        var content: String
+        var imageCount: Int
+    }
+
     public init(configuration: Configuration) {
         self.configuration = configuration
     }
@@ -110,20 +150,17 @@ public actor ModelRuntime {
             maxTokens: configuration.maxTokens,
             temperature: configuration.temperature
         )
-        let final = history.last ?? .user("Continue.")
-        let prior = history.dropLast()
-        let session = ChatSession(
-            container,
-            instructions: systemPrompt,
-            history: Array(prior),
-            generateParameters: parameters,
-            processing: UserInput.Processing(
-                resize: CGSize(width: configuration.imageDimension, height: configuration.imageDimension)
-            ),
-            additionalContext: ["enable_thinking": thinkingEnabled],
+        let signature = Self.toolSignature(tools)
+        let built = try makeStream(
+            container: container,
+            systemPrompt: systemPrompt,
+            history: history,
             tools: tools,
-            toolDispatch: nil
+            parameters: parameters,
+            thinking: thinkingEnabled,
+            toolSignature: signature
         )
+        let reused = built.reused
         let started = Date()
         var firstToken: Date?
         var text = ""
@@ -135,23 +172,29 @@ public actor ModelRuntime {
         var generationTokens = 0
         var stopped = false
 
-        let stream = session.streamDetails(to: [final])
-        var iterator = stream.makeAsyncIterator()
-        while let generation = try await iterator.next() {
-            switch generation {
-            case .chunk(let chunk):
-                if firstToken == nil { firstToken = Date() }
-                text += chunk
-            case .toolCall(let call):
-                if firstToken == nil { firstToken = Date() }
-                calls.append(call)
-            case .rejectedToolCall(let rejection):
-                rejected = rejection.reason.rawValue
-            case .info(let info):
-                promptTokens = info.promptTokenCount
-                cachedTokens = info.cachedPromptTokenCount
-                generationTokens = info.generationTokenCount
+        var iterator = built.stream.makeAsyncIterator()
+        do {
+            while let generation = try await iterator.next() {
+                switch generation {
+                case .chunk(let chunk):
+                    if firstToken == nil { firstToken = Date() }
+                    text += chunk
+                case .toolCall(let call):
+                    if firstToken == nil { firstToken = Date() }
+                    calls.append(call)
+                case .rejectedToolCall(let rejection):
+                    rejected = rejection.reason.rawValue
+                case .info(let info):
+                    promptTokens = info.promptTokenCount
+                    cachedTokens = info.cachedPromptTokenCount
+                    generationTokens = info.generationTokenCount
+                }
             }
+        } catch {
+            // A failed turn can leave the cache at an unknown position; the
+            // next turn of this task starts a fresh session.
+            endSession()
+            throw error
         }
         if text.contains("<|im_end|>") || text.contains("</s>") {
             stopped = true
@@ -174,8 +217,100 @@ public actor ModelRuntime {
             generationTokens: generationTokens,
             timeToFirstToken: firstToken.map { $0.timeIntervalSince(started) },
             generationTime: end.timeIntervalSince(started),
-            stopped: stopped
+            stopped: stopped,
+            reusedSession: reused
         )
+    }
+
+
+    /// Ends the session of the current task and releases its KV cache.
+    public func endSession() {
+        sessionLock.lock()
+        taskSession = nil
+        sessionLock.unlock()
+    }
+
+    /// Reuses the session of the task when the window only grew, and otherwise
+    /// starts one. A session keeps the KV cache, so a turn that adds a tool
+    /// result and a capture prefills those two messages rather than the whole
+    /// transcript and its images.
+    private func makeStream(
+        container: ModelContainer,
+        systemPrompt: String,
+        history: [Chat.Message],
+        tools: [ToolSpec],
+        parameters: GenerateParameters,
+        thinking: Bool,
+        toolSignature: Int
+    ) throws -> (stream: AsyncThrowingStream<Generation, Error>, reused: Bool) {
+        let messages = history.isEmpty ? [Chat.Message.user("Continue.")] : history
+        // The model's own assistant turns are not part of the comparison: the
+        // session appends its own rendering of them.
+        let fingerprints = messages
+            .filter { $0.role != .assistant }
+            .map {
+                MessageFingerprint(
+                    role: $0.role.rawValue,
+                    content: $0.content,
+                    imageCount: $0.images.count
+                )
+            }
+
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+
+        if let existing = taskSession,
+           existing.systemPrompt == systemPrompt,
+           existing.thinking == thinking,
+           existing.toolSignature == toolSignature,
+           fingerprints.count > existing.sent.count,
+           Array(fingerprints.prefix(existing.sent.count)) == existing.sent
+        {
+            var seen = 0
+            var pending: [Chat.Message] = []
+            for message in messages {
+                if message.role == .assistant { continue }
+                if seen < existing.sent.count {
+                    seen += 1
+                    continue
+                }
+                pending.append(message)
+            }
+            existing.sent = fingerprints
+            return (existing.session.streamDetails(to: pending), true)
+        }
+
+        let session = ChatSession(
+            container,
+            instructions: systemPrompt,
+            generateParameters: parameters,
+            processing: UserInput.Processing(
+                resize: CGSize(
+                    width: configuration.imageDimension,
+                    height: configuration.imageDimension
+                )
+            ),
+            additionalContext: ["enable_thinking": thinking],
+            tools: tools,
+            toolDispatch: nil
+        )
+        taskSession = TaskSession(
+            session: session,
+            systemPrompt: systemPrompt,
+            thinking: thinking,
+            toolSignature: toolSignature,
+            sent: fingerprints
+        )
+        return (session.streamDetails(to: messages), false)
+    }
+
+    private static func toolSignature(_ tools: [ToolSpec]) -> Int {
+        var hasher = Hasher()
+        for tool in tools {
+            let function = tool["function"] as? [String: any Sendable]
+            hasher.combine(function?["name"] as? String ?? "")
+        }
+        return hasher.finalize()
     }
 
     public func containerForTraining() async throws -> ModelContainer {

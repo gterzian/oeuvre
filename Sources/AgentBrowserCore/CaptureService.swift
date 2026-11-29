@@ -49,7 +49,7 @@ final class CaptureService: @unchecked Sendable {
         self.baseGrid = grid
         self.activeGrid = grid
         self.lastCaptureMark = store.changeMark
-        self.pointer = Pointer(position: CGPoint(x: grid.origin.midX, y: grid.origin.midY))
+        self.pointer = Pointer(position: Pointer.middle(of: grid))
     }
 
     var grid: GridDescriptor {

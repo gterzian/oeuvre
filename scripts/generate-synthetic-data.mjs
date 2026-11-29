@@ -135,25 +135,25 @@ for (let index = 0; index < count; index += 1) {
   const stepCaptures = captureFiles.slice(0, 5).map((file) => join(captures, file));
   const task = tasks[index % tasks.length];
   const actions = [
-    // The cells a pointer click reaches on the hello page: C3 the name input,
-    // C4 the agreement label, B5 the submit button. Each step moves the pointer
-    // and then presses where it is, and the result reports both.
+    // Name the cell to go to, then press where the pointer is: one batch per
+    // sub-task. C3 is the name input on the hello page, C4 the agreement row
+    // and B5 the submit button.
     [{ type: "move", cell: "C3" }, { type: "click" }],
     [{ type: "type", text: "Ada" }],
     [{ type: "move", cell: "C4" }, { type: "click" }],
     [{ type: "move", cell: "B5" }, { type: "click" }],
   ];
   const results = [
-    '1 move C3: delivered\n2 click at pointer: delivered\npointer at C3 (160, 150)\nfocus input#name value ""',
-    '1 type Ada: delivered\npointer at C3 (160, 150)\nfocus input#name value "Ada"',
-    "1 move C4: delivered\n2 click at pointer: delivered\npointer at C4 (160, 210)\nfocus input#agree",
-    "1 move B5: delivered\n2 click at pointer: delivered\npointer at B5 (96, 270)\nfocus input#agree",
+    '1 move C3: delivered\n2 click at pointer: delivered\npointer at (160, 150)\npress input#name, focus input#name',
+    '1 type Ada: delivered\npointer at (160, 150)\npress none, focus input#name value "Ada"',
+    "1 move C4: delivered\n2 click at pointer: delivered\npointer at (160, 210)\npress label, focus input#agree",
+    "1 move B5: delivered\n2 click at pointer: delivered\npointer at (96, 270)\npress button#submit, focus button#submit",
   ];
   const notes = [
-    "The name input is in C3; put the pointer on it and press to focus it.",
+    "The name input is C3; move there and press in one batch to focus it.",
     'The focused field holds Ada; the result line confirms the value "Ada".',
-    "Move to the agreement row in C4 and press to tick the box.",
-    "Move to the submit button in B5, press, and read what the page shows.",
+    "The agreement row is C4; move and press in one batch to tick the box.",
+    "The submit button is B5; move, press, then read what the page shows.",
   ];
   const messages = [
     message({ role: "user", content: task, step: 0 }),
@@ -192,7 +192,8 @@ for (let index = 0; index < count; index += 1) {
   messages.push(
     message({
       role: "assistant",
-      content: "I typed Ada, ticked the agreement, and clicked Submit.",
+      content:
+        "The page shows \"Hello Ada!\": the name field holds Ada, the agreement box is ticked and the form was submitted.",
       step: 4,
     })
   );
@@ -208,7 +209,8 @@ for (let index = 0; index < count; index += 1) {
     status: "finished",
     messages,
     steps: [],
-    finalReply: "I typed Ada, ticked the agreement, and clicked Submit.",
+    finalReply:
+      "The page shows \"Hello Ada!\": the name field holds Ada, the agreement box is ticked and the form was submitted.",
     lastURL:
       sourceConversation.lastURL ||
       pathToFileURL(join(dataDir, "environments/hello/site/index.html")).href,

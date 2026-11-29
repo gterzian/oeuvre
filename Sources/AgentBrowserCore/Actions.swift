@@ -7,11 +7,16 @@ struct CellTarget: Sendable, Equatable {
 }
 
 /// Where a pointer action happens: a named cell, wherever the pointer already
-/// is, or a nudge from there. A batch can move the pointer and click in the
-/// same step; the capture that follows shows where it landed.
+/// is, a move of whole cells from there, or a nudge in points. A batch can move
+/// the pointer and click in the same step; the capture that follows shows where
+/// it landed.
 enum PointerTarget: Sendable, Equatable {
     case cell(CellTarget)
     case here
+    /// Whole cells from where the pointer is: x columns right, y rows down. The
+    /// grid is a ruler to count with, not a set of names to read.
+    case cells(x: Int, y: Int)
+    /// A nudge in points, for aim finer than a cell.
     case offset(CGSize)
 }
 
@@ -139,6 +144,7 @@ enum ActionParser {
         }
         if object["text"] != nil { return "type" }
         if object["from"] != nil, object["to"] != nil { return "drag" }
+        if object["cells"] != nil { return "move" }
         if object["dx"] != nil || object["dy"] != nil { return "scroll" }
         if object["cell"] != nil { return "click" }
         if object["key"] != nil {
@@ -170,6 +176,17 @@ enum ActionParser {
             guard let target = target(object, offsetAllowed: true) else { return nil }
             return .move(target)
         case "drag":
+            // A drag names the offset it covers, counting cells from where the
+            // pointer is; from and to also work for a drag between two cells.
+            if let cells = object["cells"] as? [String: Any] {
+                return .drag(
+                    from: .here,
+                    to: .cells(
+                        x: Int(number(cells["x"]) ?? 0),
+                        y: Int(number(cells["y"]) ?? 0)
+                    )
+                )
+            }
             guard let from = object["from"] as? [String: Any],
                   let to = object["to"] as? [String: Any],
                   let fromTarget = target(from),
@@ -211,6 +228,18 @@ enum ActionParser {
             return .cell(CellTarget(cell: cell, at: point(object["at"])))
         }
         if offsetAllowed {
+            if let cells = object["cells"] as? [String: Any] {
+                return .cells(
+                    x: Int(number(cells["x"]) ?? 0),
+                    y: Int(number(cells["y"]) ?? 0)
+                )
+            }
+            if let cells = object["cells"] as? [Any], cells.count >= 2 {
+                return .cells(
+                    x: Int(number(cells[0]) ?? 0),
+                    y: Int(number(cells[1]) ?? 0)
+                )
+            }
             let dx = number(object["dx"])
             let dy = number(object["dy"])
             if dx != nil || dy != nil {
@@ -320,6 +349,13 @@ enum ActionPlayer {
             return pointer.move(to: point, within: bounds)
         case .here:
             return pointer.position
+        case .cells(let x, let y):
+            let current = pointer.position
+            let moved = CGPoint(
+                x: current.x + CGFloat(x) * grid.cellWidth,
+                y: current.y + CGFloat(y) * grid.cellHeight
+            )
+            return pointer.move(to: moved, within: bounds)
         case .offset(let offset):
             let current = pointer.position
             let moved = CGPoint(x: current.x + offset.width, y: current.y + offset.height)
@@ -333,10 +369,15 @@ enum ActionPlayer {
             return cell.cell
         case .here:
             return "at pointer"
+        case .cells(let x, let y):
+            let across = x == 0 ? nil : (x > 0 ? "\(x) right" : "\(-x) left")
+            let down = y == 0 ? nil : (y > 0 ? "\(y) down" : "\(-y) up")
+            let parts = [across, down].compactMap { $0 }
+            return parts.isEmpty ? "no cells" : "by " + parts.joined(separator: ", ")
         case .offset(let offset):
             let dx = Int(offset.width.rounded())
             let dy = Int(offset.height.rounded())
-            return "by (\(dx), \(dy))"
+            return "by (\(dx), \(dy)) points"
         }
     }
 

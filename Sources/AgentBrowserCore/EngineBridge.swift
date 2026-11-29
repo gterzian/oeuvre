@@ -172,7 +172,8 @@ final class EngineBridge: @unchecked Sendable {
                 defer { agentbrowser_free_string(pointer) }
                 let text = String(cString: pointer)
                 guard let data = text.data(using: .utf8) else { return nil }
-                return try? JSONSerialization.jsonObject(with: data)
+                // A script that returns a string yields a JSON fragment.
+                return try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
             }
         }
     }

@@ -40,27 +40,65 @@ directory.
 ## The pointer
 
 The agent has one pointer, and it is the body it moves around the page. It has
-a position in viewport points, it survives between batches, and every capture
-draws it: a red crosshair with its cell name beside it. A batch can move it to
-a cell (`{"type":"move","cell":"C3"}`), nudge it by points
-(`{"type":"move","dx":8,"dy":-6}`), and then press where it is
-(`{"type":"click"}` with no cell), so one turn both aims and acts and the
-capture that comes back shows where it landed.
+a position in viewport points, it starts at the centre of the middle cell, it
+survives between batches, and every capture shows it as the cell that holds it:
+tinted and outlined, with a dot at the exact point inside it. Actions address
+the page two ways. The primary one names the cell — `{"type":"move","cell":"C3"}`
+then `{"type":"click"}`, or `{"type":"click","cell":"C4"}` — which the base
+model can already do. The secondary one steps whole cells from the pointer
+(`{"type":"move","cells":{"x":2,"y":-1}}`) or nudges by points
+(`{"type":"move","dx":8,"dy":-6}`); that is the counting skill training is for,
+and the base model reads it as a position rather than a step, which is why it
+replayed the same delta into the corner on run `20261129-143310-hello-E92F31`.
 
-Every `act` result ends with the pointer's cell and point and with the focused
-element, for example:
+The overlay keeps the cell names in the corners and along the edges, because
+naming a cell needs them, and the active cell is drawn over them. The result
+reports the pointer in points (`pointer at (672, 390)`) and the focused
+element.
+
+Every `act` result ends with the pointer's point and with the page's own
+account of the batch:
 
 ```
 1 move C3: delivered
 2 click at pointer: delivered
-pointer at C3 (160, 150)
-focus input#name value ""
+pointer at (160, 150)
+press input#name, focus input#name value "Ada"
 ```
 
-That last line is how a batch that pressed on nothing, or typed into nothing,
-becomes visible: `focus none` means the keyboard went nowhere. The agent is told
-to finish from what the page shows — the newest capture, the pointer line and
-the focus line — rather than from its own actions having been delivered.
+`press` is the element the last press landed on and `focus` the element that has
+focus after the batch; both come from a listener the harness installs in the
+page, because this engine implements neither `document.activeElement` nor
+`:focus`. A batch that pressed on nothing reads `press none`, and typing that
+went nowhere keeps the value empty. The agent is told to finish from what the
+page shows — the newest capture and this line — rather than from its own actions
+having been delivered.
+
+## Turn cost
+
+Each task keeps one chat session so the KV cache survives between turns: a turn
+prefills the tool result and the new capture instead of the whole window and its
+images. Every turn writes one line to the app log, which is the measurement to
+read before and after a change:
+
+```
+model turn prompt=4820 cached=4410 generated=96 first=2.3s total=6.1s
+```
+
+`cached` is the part of the prompt the cache already held; a turn with
+`cached=0` rebuilt the prompt cache. A task that outgrows the window, changes
+adapter or starts over begins a new session and pays the full prefill again.
+
+Measured on run `20261129-142446-hello-786C86` (12 turns): `reused=true` on the
+turns whose window only grew, yet `cached=0` throughout, with `prompt` climbing
+2297 → 5058 and `first` 10.6 s → 22.5 s. Session reuse is in place and the
+condition holds, but a turn that adds a capture carries new media, and this
+model cannot split prepared media, so the library re-prefills. From the fourth
+capture on, `reused` also goes false: the window drops the image of the oldest
+capture once there are more than `recentCaptures`, which changes an earlier
+message and with it the prefix. Getting the win needs one of: prepared-media
+splitting for this model, a window whose earlier messages are never rewritten,
+or fewer images per turn.
 
 ## Training
 
@@ -148,6 +186,46 @@ interrupted session leaves those examples marked in `experience.json` and no
 session ever starts again until it is removed. The trajectories themselves
 stay, so the examples are rebuilt on the next launch; nothing needs
 generating twice.
+
+### What the teacher data has to teach
+
+Run `20261129-142446-hello-786C86` is the failure this data is aimed at. The
+page was correct for the goal, the pointer counted exactly as asked, and the
+model still failed:
+
+- it moved one cell per turn — `(-5,-1)`, `(-3,-1)`, `(-1,-1)` — instead of
+  counting once to the control;
+- its first three batches moved without pressing, then it pressed without
+  moving, five times at the same point;
+- it stopped at `(32, 150)`, which was outside every control at the time, and
+  kept clicking there;
+- every result carried `focus none`, and it typed twice into nothing without
+  reacting;
+- it reported "Clicking the Submit button" while the pointer was in the empty
+  margin, and never quoted the page.
+
+Run `20261129-144243-hello-43FA33`, with cell names back as the vocabulary, went
+back to four batches and reached two of the three controls — the agreement row
+(`focus input#agree`) and the button (`#submit`) — and still failed, twice over:
+it pressed the name field's *label* row, which this engine focuses only for
+checkboxes, and it reported success by reading the error text off the page
+("The form now shows 'Please enter a name' which indicates the submission was
+processed"). So the habits above stand, and two more join them: press the
+control's own box, not the text above it, and never report success from a page
+that is asking for something.
+
+So a teacher example has to show the habit, not just the endpoint:
+
+1. one batch per sub-task: move, press and type together, then look;
+2. one move that lands inside the control, preferably near its middle;
+3. `focus none` in the result means the press hit nothing: move, then press;
+4. never press twice at the same point without moving;
+5. close from the page: quote what the page shows (`Hello Ada!`), never a
+   restatement of the actions that were sent;
+6. moving is not acting: a move changes nothing until a press follows it, so a
+   batch that moves and then types must press in between. The result says so
+   outright — `press none, focus none (the keys went nowhere)` — and run
+   `20261129-145222-hello-DA3D0E` shows the base model doing it anyway.
 
 ### Known limits
 

@@ -33,11 +33,11 @@ enum BrowserPrompt {
 
         Your body
         - You have one pointer. It has a position on the page, it stays there
-          between batches, and every capture draws it: a red crosshair with its
-          cell name beside it.
-        - You read your own position the same way you read the page: look at the
-          crosshair and the cell name next to it, and compare it with where the
-          control you want begins.
+          between batches, and every capture shows it as the cell it is in: that
+          cell is tinted red with a bright border, and a dot inside it marks the
+          exact point.
+        - You read your own position the same way you read the page: find the
+          tinted cell and the name printed in it.
         - To act on something, put the pointer on it and then press. A batch may
           move and press in one step, or move, look at the capture, and press in
           the next.
@@ -55,15 +55,17 @@ enum BrowserPrompt {
           key, type and wait. The actions field is an array of objects, for example
           [{"type":"move","cell":"B3"},{"type":"click"}]. Do not send bare
           strings such as ["click","B3"].
-        - A move puts the pointer at a cell, or nudges it by dx and dy points:
-          {"type":"move","cell":"C3"}, or {"type":"move","dx":8,"dy":-6}.
-          Cells are the coarse language; dx and dy are for adjusting an aim that
-          landed a little off.
-        - A click with a cell goes there first; a click with no cell presses where
-          the pointer already is. Adding "at" with fractions of the cell's
-          width and height aims inside a cell.
-        - A drag takes from and to, each a cell or the pointer. A scroll turns the
-          wheel where the pointer is. Typing goes to the element that has focus.
+        - A move names the cell to go to: {"type":"move","cell":"C3"} puts the
+          pointer at the centre of C3. It can also step whole cells from where
+          the pointer is, {"type":"move","cells":{"x":2,"y":-1}} for two cells
+          right and one cell up, or nudge by points, {"type":"move","dx":8,"dy":-6}.
+          cells is a step from the pointer, never a position.
+        - A click names the cell to press, {"type":"click","cell":"C4"}, and a
+          click with no cell presses where the pointer already is. One batch can
+          do both: [{"type":"move","cell":"C3"},{"type":"click"}].
+        - A drag presses at the pointer and drags to the offset in cells, for
+          example {"type":"drag","cells":{"x":4,"y":0}}. A scroll turns the wheel
+          where the pointer is. Typing goes to the element that has focus.
         - Send every action that you can decide from the current capture in one
           batch. Filling in a form is one batch: move and click each field, then
           type each value. Look at the capture that follows before you submit.
@@ -80,8 +82,8 @@ enum BrowserPrompt {
 
         How results arrive
         - The result of act lists each action with its outcome, then where the
-          pointer ended up, then what has focus: for example
-          "pointer at C3 (160, 150)" and "focus input#name value \"\"".
+          pointer ended up, in points, then what has focus: for example
+          "pointer at (672, 390)" and "focus input#name value \"\"".
         - Read those two lines before you decide anything. An action that was
           delivered to nothing, a field whose focus stayed none, an empty value
           after typing: each one means the batch did not do what you meant, and
@@ -135,13 +137,16 @@ enum BrowserPrompt {
                                     "cell": [
                                         "type": "string",
                                         "description":
-                                            "The grid cell, for example F7. Leave it out to act where the pointer is.",
+                                            "The cell to go to or to press, for example C3. Leave it out to act where the pointer is.",
                                     ] as [String: any Sendable],
-                                    "at": [
-                                        "type": "array",
+                                    "cells": [
+                                        "type": "object",
                                         "description":
-                                            "Fractions of the cell's width and height, for example [0.33, 0.5].",
-                                        "items": ["type": "number"] as [String: any Sendable],
+                                            "A step of whole cells from the pointer, not a position: x columns right, y rows down.",
+                                        "properties": [
+                                            "x": ["type": "integer"] as [String: any Sendable],
+                                            "y": ["type": "integer"] as [String: any Sendable],
+                                        ] as [String: any Sendable],
                                     ] as [String: any Sendable],
                                     "button": [
                                         "type": "string",

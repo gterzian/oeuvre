@@ -12,7 +12,7 @@
     {
       "id": "short-run",
       "kind": "budget",
-      "maxSteps": 5,
+      "maxSteps": 8,
       "weight": 1
     }
   ]

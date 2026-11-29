@@ -48,25 +48,29 @@ and it moves the way a hand does: to a cell for the coarse aim, then by a few
 points to correct one.
 
 The pointer's position is part of the observation, in both channels. Every
-capture draws it as a crosshair with its cell name beside it, so the model can
-compare where it is with where a control begins. Every result ends with the
+capture draws it as the cell that holds it: that cell is tinted and outlined,
+with a dot at the exact point inside it. The grid keeps its cell names, because
+naming a cell is the action vocabulary the model already has; counting cells
+from the tinted one is the second vocabulary, and it is what training has to
+develop. The result reports the pointer in points. Every result ends with the
 pointer's cell and point and with the element that has focus after the batch,
 so a batch that pressed where nothing was, or typed into nothing, says so in
 the text as well as in the image.
 
-Actions therefore split into moving the body and acting where it is. A click
-with a cell moves and presses; a click without one presses where the pointer
-already is, which is how a batch moves and presses in a single step. Nothing is
+Actions therefore split into moving the body and acting where it is. A move
+names a cell, which is the base model's working vocabulary, or steps whole cells
+from the pointer, or nudges by points for aim finer than a cell. A click without
+a cell presses where the pointer already is, which is how a batch moves and
+presses in a single step. Nothing is
 confirmed by the fact that the harness delivered an event, so an action's
 outcome is delivered or rejected, and what the page shows afterwards is the
 result that counts.
 
 ## Grid overlay
 
-Columns carry letters and rows numbers along the edges, and every cell shows
-its label in a corner, such as `F7`. The grid exists in the image the model
-receives and as a view option in the window. The pointer moves to a cell's
-centre unless the action gives fractions of the cell for a smaller target. A
+Ruled lines divide the capture into cells; nothing is labelled. The grid exists
+in the image the model receives and as a view option in the window, and it is a
+ruler for counting moves, not an address space. A
 refined capture of a region carries a finer grid whose labels are local to the
 region; an action on that capture maps back through the region. The capture
 service draws the grid as the last step of composition, then the pointer above
@@ -79,6 +83,14 @@ optional LoRA adapter chosen in settings. The conversation is rendered through
 the model's chat template together with the browser tool declarations. The
 loop parses tool calls, asks the harness to apply them, appends the results and
 captures, and calls the model again. A reply without tool calls ends the task.
+
+The model runtime keeps one chat session per task. A session owns the KV cache,
+so a turn that adds a tool result and a capture prefills those messages instead
+of the whole transcript and its images again. The runtime reuses the session
+only while the window it is given grows and its earlier messages still
+fingerprint the same; a rewritten capture, a new task or a different adapter
+starts a fresh session. The cache is released when the task ends, and each turn
+logs its prompt, cached, generated and first-token counts to the app log.
 
 The conversation file is written after every message. A tool call in flight at
 an interruption receives an interrupted result on resume, so the model asks

@@ -84,12 +84,25 @@ final class Pointer: @unchecked Sendable {
         lock.withLock { stored }
     }
 
-    /// Moves to `point`, clamped to `bounds`, and returns where it ended.
+    /// The centre of the middle cell. Whole-cell moves keep the pointer on cell
+    /// centres, so it starts there.
+    static func middle(of grid: GridDescriptor) -> CGPoint {
+        let column = grid.columns / 2
+        let row = grid.rows / 2
+        return CGPoint(
+            x: (CGFloat(column) + 0.5) * grid.cellWidth,
+            y: (CGFloat(row) + 0.5) * grid.cellHeight
+        )
+    }
+
+    /// Moves to `point`, clamped to `bounds`, and returns where it ended. The
+    /// clamp stops half a point short of the edges: a point exactly on the edge
+    /// is outside the content and hits nothing.
     @discardableResult
     func move(to point: CGPoint, within bounds: CGRect) -> CGPoint {
         let clamped = CGPoint(
-            x: min(max(point.x, bounds.minX), bounds.maxX),
-            y: min(max(point.y, bounds.minY), bounds.maxY)
+            x: min(max(point.x, bounds.minX + 0.5), bounds.maxX - 0.5),
+            y: min(max(point.y, bounds.minY + 0.5), bounds.maxY - 0.5)
         )
         lock.withLock { stored = clamped }
         return clamped
@@ -99,13 +112,13 @@ final class Pointer: @unchecked Sendable {
         grid.cellLabel(for: position) ?? "no cell"
     }
 
-    /// The line a batch ends with: where the pointer ended, in points and in
-    /// the grid's own names.
+    /// The line a batch ends with: where the pointer is, in points. It carries
+    /// no cell name, because the action vocabulary has none.
     func describe(in grid: GridDescriptor) -> String {
         let point = position
         let x = Int(point.x.rounded())
         let y = Int(point.y.rounded())
-        return "pointer at \(label(in: grid)) (\(x), \(y))"
+        return "pointer at (\(x), \(y))"
     }
 }
 
