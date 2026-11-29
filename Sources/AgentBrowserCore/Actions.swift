@@ -6,16 +6,25 @@ struct CellTarget: Sendable, Equatable {
     var at: CGPoint?
 }
 
+/// Where a pointer action happens: a named cell, wherever the pointer already
+/// is, or a nudge from there. A batch can move the pointer and click in the
+/// same step; the capture that follows shows where it landed.
+enum PointerTarget: Sendable, Equatable {
+    case cell(CellTarget)
+    case here
+    case offset(CGSize)
+}
+
 enum WaitSpec: Sendable, Equatable {
     case milliseconds(Int)
     case change(maxMilliseconds: Int)
 }
 
 enum AgentAction: Sendable, Equatable {
-    case click(CellTarget, button: String)
-    case move(CellTarget)
-    case drag(from: CellTarget, to: CellTarget)
-    case scroll(CellTarget, dx: Double, dy: Double)
+    case click(PointerTarget, button: String)
+    case move(PointerTarget)
+    case drag(from: PointerTarget, to: PointerTarget)
+    case scroll(PointerTarget, dx: Double, dy: Double)
     case key(String, modifiers: [String])
     case type(String)
     case wait(WaitSpec)
@@ -54,16 +63,20 @@ enum ActionParser {
             let type = rawType.lowercased()
             switch type {
             case "click", "move", "scroll":
-                guard index + 1 < values.count,
-                      let cell = cellName(values[index + 1])
-                else { index += 1; continue }
-                let target = CellTarget(cell: cell, at: nil)
+                let following = index + 1 < values.count ? cellName(values[index + 1]) : nil
+                let target: PointerTarget
+                if let following, CellAddress(label: following) != nil {
+                    target = .cell(CellTarget(cell: following, at: nil))
+                    index += 2
+                } else {
+                    target = .here
+                    index += 1
+                }
                 switch type {
                 case "click": actions.append(.click(target, button: "main"))
                 case "move": actions.append(.move(target))
                 default: actions.append(.scroll(target, dx: 0, dy: 0))
                 }
-                index += 2
             case "type":
                 guard index + 1 < values.count,
                       let text = values[index + 1] as? String
@@ -84,11 +97,13 @@ enum ActionParser {
             case "drag":
                 guard index + 2 < values.count,
                       let from = cellName(values[index + 1]),
-                      let to = cellName(values[index + 2])
+                      let to = cellName(values[index + 2]),
+                      CellAddress(label: from) != nil,
+                      CellAddress(label: to) != nil
                 else { index += 1; continue }
                 actions.append(.drag(
-                    from: CellTarget(cell: from, at: nil),
-                    to: CellTarget(cell: to, at: nil)
+                    from: .cell(CellTarget(cell: from, at: nil)),
+                    to: .cell(CellTarget(cell: to, at: nil))
                 ))
                 index += 3
             default:
@@ -152,7 +167,7 @@ enum ActionParser {
             guard let target = target(object) else { return nil }
             return .click(target, button: (object["button"] as? String ?? "main").lowercased())
         case "move":
-            guard let target = target(object) else { return nil }
+            guard let target = target(object, offsetAllowed: true) else { return nil }
             return .move(target)
         case "drag":
             guard let from = object["from"] as? [String: Any],
@@ -187,9 +202,22 @@ enum ActionParser {
         }
     }
 
-    private static func target(_ object: [String: Any]) -> CellTarget? {
-        guard let cell = object["cell"] as? String else { return nil }
-        return CellTarget(cell: cell, at: point(object["at"]))
+    /// A cell names the target; no cell means the pointer's current position,
+    /// which is how a batch clicks where an earlier action moved it. Only a
+    /// move may name an offset, because that is the action that defines it.
+    private static func target(_ object: [String: Any], offsetAllowed: Bool = false) -> PointerTarget? {
+        if let cell = object["cell"] as? String {
+            guard CellAddress(label: cell) != nil else { return nil }
+            return .cell(CellTarget(cell: cell, at: point(object["at"])))
+        }
+        if offsetAllowed {
+            let dx = number(object["dx"])
+            let dy = number(object["dy"])
+            if dx != nil || dy != nil {
+                return .offset(CGSize(width: dx ?? 0, height: dy ?? 0))
+            }
+        }
+        return .here
     }
 
     private static func point(_ value: Any?) -> CGPoint? {
@@ -217,10 +245,12 @@ enum ActionPlayer {
     /// Applies one batch and returns the result line for each action. Rendering
     /// opportunities stay suppressed while the batch runs: the caller grants
     /// one after the last action, so the input events accumulate as one
-    /// batched UI update.
+    /// batched UI update. Every pointer action moves the shared `pointer`, so
+    /// the batch ends with a line saying where it left it.
     static func apply(
         _ actions: [AgentAction],
         grid: GridDescriptor,
+        pointer: Pointer,
         engine: EngineBridge
     ) -> [String] {
         var lines: [String] = []
@@ -229,35 +259,35 @@ enum ActionPlayer {
             let outcome: String
             switch action {
             case .click(let target, let button):
-                guard let point = grid.point(label: target.cell, at: target.at) else {
-                    lines.append("\(number) click \(target.cell): rejected, the cell lies outside the grid")
+                guard let point = resolve(target, grid: grid, pointer: pointer) else {
+                    lines.append("\(number) click \(name(of: target)): rejected, the cell lies outside the grid")
                     continue
                 }
                 outcome = click(point: point, button: button, engine: engine)
-                lines.append("\(number) click \(target.cell): \(outcome)")
+                lines.append("\(number) click \(name(of: target)): \(outcome)")
             case .move(let target):
-                guard let point = grid.point(label: target.cell, at: target.at) else {
-                    lines.append("\(number) move \(target.cell): rejected, the cell lies outside the grid")
+                guard let point = resolve(target, grid: grid, pointer: pointer) else {
+                    lines.append("\(number) move \(name(of: target)): rejected, the cell lies outside the grid")
                     continue
                 }
-                outcome = pointer(phase: "move", point: point, buttons: 0, engine: engine)
-                lines.append("\(number) move \(target.cell): \(outcome)")
+                outcome = sendPointer(phase: "move", point: point, buttons: 0, engine: engine)
+                lines.append("\(number) move \(name(of: target)): \(outcome)")
             case .drag(let from, let to):
-                guard let start = grid.point(label: from.cell, at: from.at),
-                      let end = grid.point(label: to.cell, at: to.at)
+                guard let start = resolve(from, grid: grid, pointer: pointer),
+                      let end = resolve(to, grid: grid, pointer: pointer)
                 else {
-                    lines.append("\(number) drag \(from.cell) to \(to.cell): rejected, a cell lies outside the grid")
+                    lines.append("\(number) drag \(name(of: from)) to \(name(of: to)): rejected, a cell lies outside the grid")
                     continue
                 }
                 outcome = drag(from: start, to: end, engine: engine)
-                lines.append("\(number) drag \(from.cell) to \(to.cell): \(outcome)")
+                lines.append("\(number) drag \(name(of: from)) to \(name(of: to)): \(outcome)")
             case .scroll(let target, let dx, let dy):
-                guard let point = grid.point(label: target.cell, at: target.at) else {
-                    lines.append("\(number) scroll \(target.cell): rejected, the cell lies outside the grid")
+                guard let point = resolve(target, grid: grid, pointer: pointer) else {
+                    lines.append("\(number) scroll \(name(of: target)): rejected, the cell lies outside the grid")
                     continue
                 }
                 outcome = scroll(point: point, dx: dx, dy: dy, engine: engine)
-                lines.append("\(number) scroll \(target.cell): \(outcome)")
+                lines.append("\(number) scroll \(name(of: target)): \(outcome)")
             case .key(let key, let modifiers):
                 outcome = press(key: key, modifiers: modifiers, engine: engine)
                 lines.append("\(number) key \(key): \(outcome)")
@@ -271,7 +301,43 @@ enum ActionPlayer {
                 lines.append("\(number) wait until change, max \(maxMilliseconds) ms: handled by the harness")
             }
         }
+        if !lines.isEmpty {
+            lines.append(pointer.describe(in: grid))
+        }
         return lines
+    }
+
+    /// Moves the pointer to where the target names and returns that point.
+    private static func resolve(
+        _ target: PointerTarget,
+        grid: GridDescriptor,
+        pointer: Pointer
+    ) -> CGPoint? {
+        let bounds = grid.origin
+        switch target {
+        case .cell(let cell):
+            guard let point = grid.point(label: cell.cell, at: cell.at) else { return nil }
+            return pointer.move(to: point, within: bounds)
+        case .here:
+            return pointer.position
+        case .offset(let offset):
+            let current = pointer.position
+            let moved = CGPoint(x: current.x + offset.width, y: current.y + offset.height)
+            return pointer.move(to: moved, within: bounds)
+        }
+    }
+
+    private static func name(of target: PointerTarget) -> String {
+        switch target {
+        case .cell(let cell):
+            return cell.cell
+        case .here:
+            return "at pointer"
+        case .offset(let offset):
+            let dx = Int(offset.width.rounded())
+            let dy = Int(offset.height.rounded())
+            return "by (\(dx), \(dy))"
+        }
     }
 
     private static func preview(_ text: String) -> String {
@@ -281,27 +347,27 @@ enum ActionPlayer {
 
     private static func click(point: CGPoint, button: String, engine: EngineBridge) -> String {
         let buttons = button == "secondary" ? 2 : 1
-        var ok = pointer(phase: "move", point: point, buttons: 0, engine: engine) == "delivered"
-        ok = pointer(phase: "down", point: point, buttons: buttons, button: button, engine: engine) == "delivered" && ok
-        ok = pointer(phase: "up", point: point, buttons: 0, button: button, engine: engine) == "delivered" && ok
+        var ok = sendPointer(phase: "move", point: point, buttons: 0, engine: engine) == "delivered"
+        ok = sendPointer(phase: "down", point: point, buttons: buttons, button: button, engine: engine) == "delivered" && ok
+        ok = sendPointer(phase: "up", point: point, buttons: 0, button: button, engine: engine) == "delivered" && ok
         return ok ? "delivered" : "rejected, the engine refused the event"
     }
 
     private static func drag(from: CGPoint, to: CGPoint, engine: EngineBridge) -> String {
-        var ok = pointer(phase: "move", point: from, buttons: 0, engine: engine) == "delivered"
-        ok = pointer(phase: "down", point: from, buttons: 1, engine: engine) == "delivered" && ok
+        var ok = sendPointer(phase: "move", point: from, buttons: 0, engine: engine) == "delivered"
+        ok = sendPointer(phase: "down", point: from, buttons: 1, engine: engine) == "delivered" && ok
         let steps = 8
         for step in 1...steps {
             let t = CGFloat(step) / CGFloat(steps)
             let point = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-            ok = pointer(phase: "move", point: point, buttons: 1, engine: engine) == "delivered" && ok
+            ok = sendPointer(phase: "move", point: point, buttons: 1, engine: engine) == "delivered" && ok
         }
-        ok = pointer(phase: "up", point: to, buttons: 0, engine: engine) == "delivered" && ok
+        ok = sendPointer(phase: "up", point: to, buttons: 0, engine: engine) == "delivered" && ok
         return ok ? "delivered" : "rejected, the engine refused an event"
     }
 
     private static func scroll(point: CGPoint, dx: Double, dy: Double, engine: EngineBridge) -> String {
-        _ = pointer(phase: "move", point: point, buttons: 0, engine: engine)
+        _ = sendPointer(phase: "move", point: point, buttons: 0, engine: engine)
         let event: [String: Any] = [
             "type": "wheel",
             "x": point.x,
@@ -313,7 +379,7 @@ enum ActionPlayer {
         return engine.send(JSON.string(event)) ? "delivered" : "rejected, the engine refused the event"
     }
 
-    private static func pointer(
+    private static func sendPointer(
         phase: String,
         point: CGPoint,
         buttons: Int,

@@ -44,10 +44,8 @@ final class Trainer: @unchecked Sendable {
     private let adapterStore: AdapterStore
     private let settings: LockedSettings
     private let activity: TaskActivity
-    private let entries: EntryStore
     private var task: Task<Void, Never>?
     private let lock = NSLock()
-    private var running = false
     private var latestStep = 0
     private var latestLoss: Float?
     private var latestAdapter: String?
@@ -55,20 +53,21 @@ final class Trainer: @unchecked Sendable {
     private var latestMessage = ""
     private var sessionStartedAt: Date?
 
-    var onUpdate: ((TrainerUpdate) -> Void)?
+    /// A training step is a blocking GPU call, so the closure has to be
+    /// `@Sendable`: a non-Sendable one would inherit the main actor from
+    /// whoever set it and be called off it.
+    var onUpdate: (@Sendable (TrainerUpdate) -> Void)?
 
     init(
         runtime: ModelRuntime,
         adapterStore: AdapterStore,
         settings: LockedSettings,
-        activity: TaskActivity,
-        entries: EntryStore
+        activity: TaskActivity
     ) {
         self.runtime = runtime
         self.adapterStore = adapterStore
         self.settings = settings
         self.activity = activity
-        self.entries = entries
     }
 
     func start() {
@@ -85,6 +84,25 @@ final class Trainer: @unchecked Sendable {
     func stop() {
         task?.cancel()
         task = nil
+    }
+
+    /// Cancels the session and returns once it is out of the training state,
+    /// or after `grace`. The training loop observes cancellation only at a
+    /// step boundary, because a step is one blocking GPU call.
+    @discardableResult
+    func stopAndWait(grace: Duration) async -> Bool {
+        stop()
+        let deadline = ContinuousClock.now.advanced(by: grace)
+        while isTraining, ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return !isTraining
+    }
+
+    private var isTraining: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestState == "training"
     }
 
     func status() -> TrainerUpdate {
@@ -163,7 +181,7 @@ final class Trainer: @unchecked Sendable {
                 configuration: TrainingConfiguration(
                     checkpointEvery: settings.checkpointEverySteps
                 ),
-                shouldStop: { [activity] in activity.isRunning },
+                shouldStop: { [activity] in activity.isRunning || Task.isCancelled },
                 progress: { [weak self] update in
                     self?.set(
                         state: "training",
@@ -179,6 +197,15 @@ final class Trainer: @unchecked Sendable {
                 return
             }
             adapterStore.addSteps(latestStep)
+            // A cancelled session is not a finished one: its adapter holds the
+            // steps it got through, and the store must not offer it.
+            if Task.isCancelled {
+                var stopped = manifest
+                stopped.status = "stopped"
+                adapterStore.write(stopped)
+                set(state: "stopped", adapter: id, message: "Stopped at a step boundary; checkpoint saved.")
+                return
+            }
             adapterStore.promoteCandidate(id: id)
             var finished = manifest
             finished.status = "candidate"
@@ -207,7 +234,11 @@ final class Trainer: @unchecked Sendable {
                   let score = (rating["score"] as? NSNumber)?.doubleValue
             else { continue }
             processed.append(run.path)
-            if let (_, record) = ConversationStore.load(from: run) {
+            // A synthetic run is a teacher example, not an evaluation of an
+            // adapter; its rating must not move the baseline a real candidate
+            // run is compared against.
+            let isSynthetic = (rating["synthetic"] as? Bool) ?? false
+            if !isSynthetic, let (_, record) = ConversationStore.load(from: run) {
                 adapterStore.noteRating(run: run, record: record, score: score, settings: settings)
             }
             guard score >= 50 else { continue }

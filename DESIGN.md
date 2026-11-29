@@ -38,15 +38,39 @@ are pointer moves, clicks, drags, scrolls, key presses, typing, captures and
 waits. Input actions arrive in one batch per tool call; the tool result carries
 the capture taken at the settled point after the batch.
 
+## The pointer as the agent's body
+
+The attempt is an embodied browser agent, not a text interface to a page: the
+lessons come from embodied agents in virtual worlds, where the agent has a body
+it moves and a view it has to read, and learns from what changed after it moved.
+The pointer is that body. It has one position, it stays there between batches,
+and it moves the way a hand does: to a cell for the coarse aim, then by a few
+points to correct one.
+
+The pointer's position is part of the observation, in both channels. Every
+capture draws it as a crosshair with its cell name beside it, so the model can
+compare where it is with where a control begins. Every result ends with the
+pointer's cell and point and with the element that has focus after the batch,
+so a batch that pressed where nothing was, or typed into nothing, says so in
+the text as well as in the image.
+
+Actions therefore split into moving the body and acting where it is. A click
+with a cell moves and presses; a click without one presses where the pointer
+already is, which is how a batch moves and presses in a single step. Nothing is
+confirmed by the fact that the harness delivered an event, so an action's
+outcome is delivered or rejected, and what the page shows afterwards is the
+result that counts.
+
 ## Grid overlay
 
 Columns carry letters and rows numbers along the edges, and every cell shows
 its label in a corner, such as `F7`. The grid exists in the image the model
-receives and as a view option in the window. A pointer action names a cell and
-may name fractions of the cell for a smaller target. A refined capture of a
-region carries a finer grid whose labels are local to the region; an action on
-that capture maps back through the region. The capture service draws the grid
-as the last step of composition.
+receives and as a view option in the window. The pointer moves to a cell's
+centre unless the action gives fractions of the cell for a smaller target. A
+refined capture of a region carries a finer grid whose labels are local to the
+region; an action on that capture maps back through the region. The capture
+service draws the grid as the last step of composition, then the pointer above
+it.
 
 ## Agent loop
 
@@ -68,15 +92,18 @@ The harness supplies positions in points from the top-left of the web area and
 calls `WebviewProvider::send_ui_event`, the same entry point platform input
 takes. A click is a pointer move, pointer down and pointer up with the main
 button. A move places the pointer without pressing. A drag moves, presses,
-moves along a path and releases. A scroll turns the wheel at the cell. A key
-press carries a key name, physical code and modifier set. Typing sends key
+moves along a path and releases. A scroll turns the wheel where the pointer is.
+A key press carries a key name, physical code and modifier set. Typing sends key
 events for ASCII and IME commit events for other text. The harness keeps the
 pointer button state.
 
 The `act` tool carries a `note` and a list of actions: `click`, `move`,
-`drag`, `scroll`, `key`, `type`, `wait`. The `capture` tool takes an optional
-cell region and an optional frame count. Result lines say `delivered` or name
-why an action was rejected, followed by the settled status.
+`drag`, `scroll`, `key`, `type`, `wait`. A `move` names a cell or a `dx`/`dy`
+offset in points; `click`, `drag` and `scroll` name a cell or act where the
+pointer is. The `capture` tool takes an optional cell region and an optional
+frame count. Result lines say `delivered` or name why an action was rejected,
+end with the pointer's cell and point and with the focused element, and are
+followed by the settled status.
 
 ## Capture timing
 
@@ -180,8 +207,17 @@ The trainer watches the trajectories directory. It takes steps on the base
 model the loop has loaded, holds optimizer state only while training, and
 yields after the current step when a task starts. A session starts when enough
 new examples exist, mixes them with older examples, and ends after the set
-number of passes. Checkpoints are written atomically every few minutes and a
-session resumes from its latest checkpoint. The last checkpoint becomes a
+number of passes. One example is one conversation prepared once: the prompt is
+prepared with its captures, and the loss mask starts where the assistant turn
+begins, which the chat template measures on its own — preparing the same
+captures a second time only repeated the image work. LoRA weights are written
+atomically every `checkpointEverySteps` steps and once more at the last
+completed step; a session resumes from its latest checkpoint. A step is one
+blocking GPU call, so cancellation is observed at the next step boundary: a
+stopped session keeps its checkpoint but is not promoted to candidate. Quitting waits briefly for
+that boundary, and when it does not arrive the process leaves without running
+MLX's static destructors, because releasing the Metal device under a step in
+flight crashes in the command encoder. The last checkpoint becomes a
 candidate adapter with a manifest recording the base model, parent, experience
 hash, hyperparameters, system prompt, grid and window settings.
 

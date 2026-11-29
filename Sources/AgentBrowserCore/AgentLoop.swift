@@ -319,7 +319,7 @@ final class AgentLoop: @unchecked Sendable {
             if let firstWait {
                 let prefix = Array(actions[..<firstWait])
                 if !prefix.isEmpty {
-                    lines.append(contentsOf: ActionPlayer.apply(prefix, grid: captureService.grid, engine: engine))
+                    lines.append(contentsOf: ActionPlayer.apply(prefix, grid: captureService.grid, pointer: captureService.pointer, engine: engine))
                 }
                 switch actions[firstWait] {
                 case .wait(.milliseconds(let milliseconds)):
@@ -335,12 +335,15 @@ final class AgentLoop: @unchecked Sendable {
                 }
                 let suffix = Array(actions[(firstWait + 1)...])
                 if !suffix.isEmpty {
-                    lines.append(contentsOf: ActionPlayer.apply(suffix, grid: captureService.grid, engine: engine))
+                    lines.append(contentsOf: ActionPlayer.apply(suffix, grid: captureService.grid, pointer: captureService.pointer, engine: engine))
                     capture = await captureService.captureAfterActions(step: step)
                 }
             } else {
-                lines.append(contentsOf: ActionPlayer.apply(actions, grid: captureService.grid, engine: engine))
+                lines.append(contentsOf: ActionPlayer.apply(actions, grid: captureService.grid, pointer: captureService.pointer, engine: engine))
                 capture = await captureService.captureAfterActions(step: step)
+            }
+            if let focus = focusLine() {
+                lines.append(focus)
             }
             let result = "\(lines.joined(separator: "\n"))\n\(capture?.caption ?? "settled")\nA capture follows."
             return ToolOutcome(resultText: result, resultLines: lines, capture: capture, note: note)
@@ -364,6 +367,26 @@ final class AgentLoop: @unchecked Sendable {
                 note: nil
             )
         }
+    }
+
+    /// What has focus after a batch. Typing goes to the focused element, so a
+    /// batch that clicked nothing and typed anyway shows up here as focus none,
+    /// which is the observation that stops a run reporting work it did not do.
+    private func focusLine() -> String? {
+        let script = """
+        (() => {
+          const active = document.activeElement;
+          if (!active || active === document.body || active === document.documentElement) {
+            return "focus none";
+          }
+          const name = active.id ? active.localName + "#" + active.id : active.localName;
+          const value = typeof active.value === "string" ? active.value : null;
+          if (value === null) return "focus " + name;
+          const shown = value.length > 40 ? value.slice(0, 40) + "…" : value;
+          return "focus " + name + " value " + JSON.stringify(shown);
+        })()
+        """
+        return engine.evaluate(script) as? String
     }
 
     private func parseRegion(_ text: String?) -> CGRect? {

@@ -71,13 +71,6 @@ const tasks = [
   "Complete the greeting form for Ada and agree to the terms before submitting.",
   "Fill the name field with Ada, select the agreement checkbox, and submit.",
 ];
-const notes = [
-  "Click the name field first.",
-  "The field is focused; type the name.",
-  "Tick the agreement checkbox.",
-  "Click Submit to finish the form.",
-];
-
 function id(prefix) {
   return `${prefix}_${Math.random().toString(16).slice(2)}${Date.now().toString(16)}`;
 }
@@ -91,9 +84,24 @@ function message(fields) {
   };
 }
 
-function toolCall(step, name, argumentsObject, note) {
+// The app writes `argumentsJSON` with sorted keys; a target the model learns
+// must match that serialization token for token.
+function sortedJSON(value) {
+  if (Array.isArray(value)) {
+    return `[${value.map(sortedJSON).join(",")}]`;
+  }
+  if (value && typeof value === "object") {
+    const members = Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${sortedJSON(value[key])}`);
+    return `{${members.join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function toolCall(name, argumentsObject, note) {
   return {
-    argumentsJSON: JSON.stringify({ actions: argumentsObject, note }),
+    argumentsJSON: sortedJSON({ actions: argumentsObject, note }),
     id: id("call"),
     name,
   };
@@ -127,10 +135,25 @@ for (let index = 0; index < count; index += 1) {
   const stepCaptures = captureFiles.slice(0, 5).map((file) => join(captures, file));
   const task = tasks[index % tasks.length];
   const actions = [
-    [{ type: "click", cell: "G3" }],
+    // The cells a pointer click reaches on the hello page: C3 the name input,
+    // C4 the agreement label, B5 the submit button. Each step moves the pointer
+    // and then presses where it is, and the result reports both.
+    [{ type: "move", cell: "C3" }, { type: "click" }],
     [{ type: "type", text: "Ada" }],
-    [{ type: "click", cell: "C4" }],
-    [{ type: "click", cell: "B5" }],
+    [{ type: "move", cell: "C4" }, { type: "click" }],
+    [{ type: "move", cell: "B5" }, { type: "click" }],
+  ];
+  const results = [
+    '1 move C3: delivered\n2 click at pointer: delivered\npointer at C3 (160, 150)\nfocus input#name value ""',
+    '1 type Ada: delivered\npointer at C3 (160, 150)\nfocus input#name value "Ada"',
+    "1 move C4: delivered\n2 click at pointer: delivered\npointer at C4 (160, 210)\nfocus input#agree",
+    "1 move B5: delivered\n2 click at pointer: delivered\npointer at B5 (96, 270)\nfocus input#agree",
+  ];
+  const notes = [
+    "The name input is in C3; put the pointer on it and press to focus it.",
+    'The focused field holds Ada; the result line confirms the value "Ada".',
+    "Move to the agreement row in C4 and press to tick the box.",
+    "Move to the submit button in B5, press, and read what the page shows.",
   ];
   const messages = [
     message({ role: "user", content: task, step: 0 }),
@@ -144,23 +167,15 @@ for (let index = 0; index < count; index += 1) {
   ];
 
   for (let step = 1; step <= 4; step += 1) {
-    const call = toolCall(step, "act", actions[step - 1], notes[step - 1]);
+    const call = toolCall("act", actions[step - 1], notes[step - 1]);
     messages.push(
       message({ role: "assistant", content: "", step, toolCalls: [call] })
     );
-    const result =
-      step === 1
-        ? "1 click G3: delivered"
-        : step === 2
-          ? "1 type Ada: delivered"
-          : step === 3
-            ? "1 click C4: delivered"
-            : "1 click B5: delivered";
     messages.push(
       toolResult(
         step,
         call.id,
-        `${result}\nStep ${step}, grid A-T by 1-12, 1280 by 720 points, viewport 1280 by 720 points\nA capture follows.`
+        `${results[step - 1]}\nStep ${step}, grid A-T by 1-12, 1280 by 720 points, viewport 1280 by 720 points\nA capture follows.`
       )
     );
     if (step < 4 && stepCaptures[step]) {
@@ -209,7 +224,11 @@ for (let index = 0; index < count; index += 1) {
   await writeFile(
     join(runDir, "rating.json"),
     JSON.stringify(
-      { score: 90, justification: "Synthetic teacher run for the basic hello form." },
+      {
+        score: 90,
+        synthetic: true,
+        justification: "Synthetic teacher run for the basic hello form.",
+      },
       null,
       2
     )

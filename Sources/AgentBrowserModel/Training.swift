@@ -119,18 +119,27 @@ extension ModelRuntime {
                 if shouldStop() { break }
                 let promptMessages = [Chat.Message.system(example.systemPrompt)]
                     + example.messages
-                let promptInput = try await context.processor.prepare(
-                    input: UserInput(chat: promptMessages, tools: nil)
-                )
-                var fullMessages = promptMessages
-                fullMessages.append(.assistant(example.target))
                 let fullInput = try await context.processor.prepare(
-                    input: UserInput(chat: fullMessages, tools: nil)
+                    input: UserInput(
+                        chat: promptMessages + [.assistant(example.target)], tools: nil)
                 )
-                let promptCount = promptInput.text.tokens.dim(-1)
                 let fullTokens = fullInput.text.tokens
                 let length = fullTokens.dim(-1)
-                guard length > promptCount + 1 else { continue }
+                // The assistant turn is the only text the processor adds after
+                // the prompt, so measuring the turn locates the prompt instead
+                // of preparing the captures a second time to count them.
+                var promptCount: Int?
+                if let measuring = context.tokenizer as? any ChatTurnMeasuring,
+                   let turnCount = try? measuring.assistantTurnTokenCount(content: example.target),
+                   turnCount > 0, turnCount < length
+                {
+                    promptCount = length - turnCount
+                } else {
+                    promptCount = try await context.processor.prepare(
+                        input: UserInput(chat: promptMessages, tools: nil)
+                    ).text.tokens.dim(-1)
+                }
+                guard let promptCount, length > promptCount + 1 else { continue }
                 let lossValue = Self.trainingStep(
                     model: model,
                     optimizer: optimizer,
@@ -155,6 +164,11 @@ extension ModelRuntime {
                 ))
                 _ = tokenizer
                 if shouldStop() { break }
+            }
+            // The step the session reports must be the step the weights hold,
+            // or a resume would start from weights it does not have.
+            if step > initialStep, step % configuration.checkpointEvery != 0 {
+                try LoRATrain.saveLoRAWeights(model: model, url: adaptersURL)
             }
             model.train(wasTraining)
             return step

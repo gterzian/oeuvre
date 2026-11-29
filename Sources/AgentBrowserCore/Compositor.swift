@@ -96,7 +96,13 @@ enum Compositor {
 }
 
 enum GridOverlay {
-    static func draw(on context: CGContext, image: CGImage, grid: GridDescriptor, viewport: CGSize) {
+    static func draw(
+        on context: CGContext,
+        image: CGImage,
+        grid: GridDescriptor,
+        viewport: CGSize,
+        pointer: CGPoint? = nil
+    ) {
         let height = viewport.height
         let cellWidth = grid.cellWidth
         let cellHeight = grid.cellHeight
@@ -175,6 +181,60 @@ enum GridOverlay {
             )
         }
         context.restoreGState()
+
+        // Drawn last so the marker and its cell name sit above the grid.
+        if let pointer {
+            drawPointer(
+                pointer,
+                grid: grid,
+                context: context,
+                canvasHeight: height
+            )
+        }
+    }
+
+    /// The pointer marker: a crimson crosshair with a dot and the cell name, so
+    /// the model can see where the last batch left the pointer and how far it
+    /// sits from the edge of a control.
+    private static func drawPointer(
+        _ point: CGPoint,
+        grid: GridDescriptor,
+        context: CGContext,
+        canvasHeight: CGFloat
+    ) {
+        let arm: CGFloat = 11
+        let colour = CGColor(red: 0.86, green: 0.10, blue: 0.26, alpha: 1)
+        let halo = CGColor(gray: 1, alpha: 0.9)
+        let centreY = canvasHeight - point.y
+        context.saveGState()
+        context.setLineCap(.round)
+        for pass in 0..<2 {
+            context.setStrokeColor(pass == 0 ? halo : colour)
+            context.setLineWidth(pass == 0 ? 4 : 1.4)
+            context.move(to: CGPoint(x: point.x - arm, y: centreY))
+            context.addLine(to: CGPoint(x: point.x + arm, y: centreY))
+            context.move(to: CGPoint(x: point.x, y: centreY - arm))
+            context.addLine(to: CGPoint(x: point.x, y: centreY + arm))
+            context.strokePath()
+        }
+        context.setFillColor(colour)
+        context.fillEllipse(
+            in: CGRect(x: point.x - 3, y: centreY - 3, width: 6, height: 6))
+        context.restoreGState()
+
+        let label = grid.cellLabel(for: point) ?? ""
+        guard !label.isEmpty else { return }
+        let fontSize = max(9, min(12, grid.cellWidth * 0.2))
+        let font = CTFontCreateWithName("Menlo-Bold" as CFString, fontSize, nil)
+        drawText(
+            label,
+            at: CGPoint(x: point.x + arm + 3, y: point.y + arm - fontSize),
+            context: context,
+            canvasHeight: canvasHeight,
+            font: font,
+            fill: CGColor(gray: 1, alpha: 0.98),
+            stroke: colour
+        )
     }
 
     private static func drawText(

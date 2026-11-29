@@ -39,12 +39,17 @@ final class CaptureService: @unchecked Sendable {
     private var navigationMark = 0
     private var recent: [Capture] = []
 
+    /// Where the pointer is. Every pointer action moves it and every capture
+    /// draws it, so the model sees where its last batch landed.
+    let pointer: Pointer
+
     init(store: LayerStore, engine: EngineBridge, grid: GridDescriptor) {
         self.store = store
         self.engine = engine
         self.baseGrid = grid
         self.activeGrid = grid
         self.lastCaptureMark = store.changeMark
+        self.pointer = Pointer(position: CGPoint(x: grid.origin.midX, y: grid.origin.midY))
     }
 
     var grid: GridDescriptor {
@@ -215,7 +220,10 @@ final class CaptureService: @unchecked Sendable {
             image = cropAndScale(base, region: refined.origin, scale: 2, grid: refined, viewport: viewport)
         } else {
             descriptor = lock.withLock { baseGrid }
-            image = drawGrid ? overlay(base, grid: descriptor, viewport: viewport) : base
+            let mark = pointer.position
+            image = drawGrid
+                ? overlay(base, grid: descriptor, viewport: viewport, pointer: mark)
+                : base
         }
         let png = ImageSupport.pngData(image) ?? Data()
         let status = note == .stillActive ? " — still active after the deadline" : ""
@@ -237,7 +245,12 @@ final class CaptureService: @unchecked Sendable {
         return capture
     }
 
-    private func overlay(_ image: CGImage, grid: GridDescriptor, viewport: CGSize) -> CGImage {
+    private func overlay(
+        _ image: CGImage,
+        grid: GridDescriptor,
+        viewport: CGSize,
+        pointer: CGPoint?
+    ) -> CGImage {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Big.union(
             CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -252,7 +265,13 @@ final class CaptureService: @unchecked Sendable {
             bitmapInfo: bitmapInfo.rawValue
         ) else { return image }
         context.draw(image, in: CGRect(origin: .zero, size: viewport))
-        GridOverlay.draw(on: context, image: image, grid: grid, viewport: viewport)
+        GridOverlay.draw(
+            on: context,
+            image: image,
+            grid: grid,
+            viewport: viewport,
+            pointer: pointer
+        )
         return context.makeImage() ?? image
     }
 
@@ -292,11 +311,17 @@ final class CaptureService: @unchecked Sendable {
                 columns: grid.columns,
                 rows: grid.rows
             )
+            // The crop is drawn at `scale`, so the pointer moves with it.
+            let mark = pointer.position
+            let localPointer = clipped.contains(mark)
+                ? CGPoint(x: (mark.x - clipped.minX) * scale, y: (mark.y - clipped.minY) * scale)
+                : nil
             GridOverlay.draw(
                 on: context,
                 image: context.makeImage() ?? image,
                 grid: local,
-                viewport: CGSize(width: width, height: height)
+                viewport: CGSize(width: width, height: height),
+                pointer: localPointer
             )
         }
         return context.makeImage() ?? image

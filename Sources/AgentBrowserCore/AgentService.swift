@@ -281,8 +281,7 @@ final class AgentService {
             runtime: runtime,
             adapterStore: adapterStore,
             settings: settingsBox,
-            activity: activity,
-            entries: entries
+            activity: activity
         )
         trainer.onUpdate = { [weak self] update in
             AgentLog.write(
@@ -335,6 +334,13 @@ final class AgentService {
         captureService = nil
         runtime = nil
         EngineBridge.shutdown()
+    }
+
+    /// Stops the trainer and reports whether it reached a step boundary within
+    /// `grace`. Metal resources are released after this point, so a caller that
+    /// gets `false` must not let the process run its destructors.
+    func stopTraining(grace: Duration = .seconds(3)) async -> Bool {
+        await trainer?.stopAndWait(grace: grace) ?? true
     }
 
     func clearDebugView() {

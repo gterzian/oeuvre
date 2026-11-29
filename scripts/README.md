@@ -12,3 +12,9 @@
 - `smoke-test.sh` installs `examples/hello` into the data directory, stops any
   old app, and runs one inference task through `launch`, `prompt` and
   `verify`. It does not enable training.
+- `generate-synthetic-data.mjs` writes teacher trajectories for the hello form
+  from one rated run: the run's captures, the correct action sequence in place
+  of what the source run did. It writes `rating.json` marked
+  `"synthetic": true`, which the trainer uses to keep the rating out of an
+  adapter's evaluation statistics. It emits four examples per run, so pick a
+  `--count` whose product with four is what the session should take steps on.

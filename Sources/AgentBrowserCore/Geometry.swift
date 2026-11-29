@@ -69,6 +69,46 @@ struct GridDescriptor: Codable, Equatable, Sendable {
     }
 }
 
+/// Where the pointer is, in viewport points. A pointer action moves it and
+/// every capture draws it, so the model can see where a batch left the pointer
+/// and correct the position before the next click.
+final class Pointer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: CGPoint
+
+    init(position: CGPoint) {
+        self.stored = position
+    }
+
+    var position: CGPoint {
+        lock.withLock { stored }
+    }
+
+    /// Moves to `point`, clamped to `bounds`, and returns where it ended.
+    @discardableResult
+    func move(to point: CGPoint, within bounds: CGRect) -> CGPoint {
+        let clamped = CGPoint(
+            x: min(max(point.x, bounds.minX), bounds.maxX),
+            y: min(max(point.y, bounds.minY), bounds.maxY)
+        )
+        lock.withLock { stored = clamped }
+        return clamped
+    }
+
+    func label(in grid: GridDescriptor) -> String {
+        grid.cellLabel(for: position) ?? "no cell"
+    }
+
+    /// The line a batch ends with: where the pointer ended, in points and in
+    /// the grid's own names.
+    func describe(in grid: GridDescriptor) -> String {
+        let point = position
+        let x = Int(point.x.rounded())
+        let y = Int(point.y.rounded())
+        return "pointer at \(label(in: grid)) (\(x), \(y))"
+    }
+}
+
 struct CellAddress: Equatable, Sendable {
     var column: Int
     var row: Int
