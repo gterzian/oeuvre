@@ -126,8 +126,9 @@ git-ignored, so neither the weights nor the runs reach the repository.
 
 | file | holds |
 | --- | --- |
-| `.data/adapters/<id>/adapters.safetensors` | the LoRA weights |
-| `.data/adapters/<id>/checkpoint.json` | `{"step": N}` for those weights |
+| `.data/adapters/<id>/adapters.safetensors` | the LoRA weights, with the step they hold in their safetensors metadata |
+| `.data/adapters/<id>/checkpoint.json` | `{"step": N}` for adapters written before the step moved into the weights |
+| `.data/adapters/<id>/session.json` | the runs an unfinished session trains on, so it resumes |
 | `.data/adapters/<id>/adapter_config.json` | fine-tune type, layers, rank, scale |
 | `.data/adapters/<id>/manifest.json` | base model, parent, hyperparameters, status |
 | `.data/adapters/state.json` | active and candidate adapter, ratings, preferences, step budget |
@@ -359,9 +360,11 @@ about how it behaves on one.
   with the assistant turn is rendered with `<|im_start|>assistant\n<think>\n`
   after its last `<|im_end|>\n`. The loss covers those trailing tokens: the
   example ends by asking for a next turn rather than with the reply.
-- A task that starts mid-session stops the trainer at the step boundary and
-  the session is not continued afterwards; the checkpoint it wrote is not
-  promoted to candidate.
+- A task that starts mid-session stops the trainer at the step boundary; the
+  session stays resumable and continues when no task runs. A session that
+  crashes resumes from its last checkpoint on the next start.
+- A GPU command-buffer timeout terminates the process inside a training step.
+  The checkpoint written before it is what the next start resumes from.
 - A click that lands on text produces pointer events with no element target in
   the page's trace, so a click on a label's words counts as a pointer miss in
   `verify` even though it toggled the control. Give a target text an id, or read

@@ -89,6 +89,16 @@ public struct TrainingUpdate: Sendable {
 }
 
 extension ModelRuntime {
+    /// A session's step counts and the running loss it reports. Both are
+    /// carried across a resume, so the log reads as one session rather than
+    /// restarting its mean at the checkpoint.
+    public struct TrainingResult: Sendable {
+        public var initialStep: Int
+        public var finalStep: Int
+        public var lossSum: Float
+        public var lossCount: Int
+    }
+
     /// Run one LoRA training session over `examples`. The container lock is
     /// held for the session, but the loop stops at the current step boundary
     /// as soon as `shouldStop` returns true, so a task waits at most one
@@ -100,14 +110,15 @@ extension ModelRuntime {
         configuration: TrainingConfiguration,
         shouldStop: @escaping @Sendable () -> Bool,
         progress: @escaping @Sendable (TrainingUpdate) -> Void
-    ) async throws {
-        guard !examples.isEmpty else { return }
+    ) async throws -> TrainingResult {
+        guard !examples.isEmpty else {
+            return TrainingResult(initialStep: 0, finalStep: 0, lossSum: 0, lossCount: 0)
+        }
         let container = try await containerForTraining()
-        var prepared = try AdapterFiles.prepare(
+        let prepared = try AdapterFiles.prepare(
             adapterDirectory: adapterDirectory,
             configuration: configuration,
-            parentAdapterDirectory: parentAdapterDirectory,
-            examples: examples
+            parentAdapterDirectory: parentAdapterDirectory
         )
         let initialStep = prepared.step
         let adaptersURL = prepared.adaptersURL
@@ -121,7 +132,7 @@ extension ModelRuntime {
         let imageProcessing = UserInput.Processing(
             resize: CGSize(width: imageDimension, height: imageDimension)
         )
-        let finalStep = try await container.perform { (context: ModelContext) async throws -> Int in
+        let result = try await container.perform { (context: ModelContext) async throws -> TrainingResult in
             let languageModel = context.model
             let adapter: LoRAContainer
             do {
@@ -143,10 +154,12 @@ extension ModelRuntime {
             let wasTraining = model.training
             model.train()
             defer { model.train(wasTraining) }
-            var totalLoss: Float = 0
-            var lossCount = 0
+            var totalLoss = prepared.lossSum
+            var lossCount = prepared.lossCount
             var step = initialStep
-            for example in examples {
+            // A resumed session continues where its checkpoint left off: the
+            // examples before `initialStep` already produced their update.
+            for example in examples.dropFirst(min(initialStep, examples.count)) {
                 if shouldStop() { break }
                 let promptMessages = [Chat.Message.system(example.systemPrompt)]
                     + example.messages
@@ -199,8 +212,12 @@ extension ModelRuntime {
                 step += 1
                 let checkpoint: URL?
                 if step % configuration.checkpointEvery == 0 {
-                    checkpoint = adaptersURL
-                    try LoRATrain.saveLoRAWeights(model: model, url: adaptersURL)
+                    checkpoint = try Self.saveCheckpoint(
+                        model: model,
+                        adaptersURL: adaptersURL,
+                        step: step,
+                        lossSum: totalLoss,
+                        lossCount: lossCount)
                 } else {
                     checkpoint = nil
                 }
@@ -217,15 +234,55 @@ extension ModelRuntime {
                 ))
                 if shouldStop() { break }
             }
-            // The step the session reports must be the step the weights hold,
-            // or a resume would start from weights it does not have.
+            // A session that stops between checkpoint boundaries still leaves
+            // its last step on disk, so the next one resumes from it.
             if step > initialStep, step % configuration.checkpointEvery != 0 {
-                try LoRATrain.saveLoRAWeights(model: model, url: adaptersURL)
+                _ = try Self.saveCheckpoint(
+                    model: model,
+                    adaptersURL: adaptersURL,
+                    step: step,
+                    lossSum: totalLoss,
+                    lossCount: lossCount)
             }
-            return step
+            return TrainingResult(
+                initialStep: initialStep,
+                finalStep: step,
+                lossSum: totalLoss,
+                lossCount: lossCount)
         }
-        prepared.step = finalStep
-        try AdapterFiles.finish(prepared)
+        return result
+    }
+
+    /// Write the adapter and the position it resumes from as one file. The
+    /// safetensors metadata carries the step, the loss sum and the example
+    /// count, so weights and step cannot disagree after a crash. The file is
+    /// written beside the checkpoint and moved over it, so a save that stops
+    /// partway leaves the previous checkpoint intact.
+    private static func saveCheckpoint(
+        model: Module,
+        adaptersURL: URL,
+        step: Int,
+        lossSum: Float,
+        lossCount: Int
+    ) throws -> URL {
+        let directory = adaptersURL.deletingLastPathComponent()
+        let temporary = directory.appendingPathComponent(
+            ".adapters-\(step)-\(UUID().uuidString).safetensors")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let parameters = Dictionary(uniqueKeysWithValues: model.trainableParameters().flattened())
+        try save(
+            arrays: parameters,
+            metadata: ["step": "\(step)", "loss": "\(lossSum)", "count": "\(lossCount)"],
+            url: temporary)
+        if FileManager.default.fileExists(atPath: adaptersURL.path) {
+            _ = try FileManager.default.replaceItemAt(adaptersURL, withItemAt: temporary)
+        } else {
+            try FileManager.default.moveItem(at: temporary, to: adaptersURL)
+        }
+        // The weights now carry the step, so a marker left by an older format
+        // would only contradict them.
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("checkpoint.json"))
+        return adaptersURL
     }
 
     /// One optimizer update over the target turn, with the prompt as cached
@@ -331,6 +388,8 @@ enum TrainError: Error, LocalizedError {
 
 private struct AdapterFiles {
     var step: Int
+    var lossSum: Float
+    var lossCount: Int
     var adaptersURL: URL
 }
 
@@ -338,8 +397,7 @@ private extension AdapterFiles {
     static func prepare(
         adapterDirectory: URL,
         configuration: TrainingConfiguration,
-        parentAdapterDirectory: URL?,
-        examples: [TrainingExample]
+        parentAdapterDirectory: URL?
     ) throws -> AdapterFiles {
         try FileManager.default.createDirectory(at: adapterDirectory, withIntermediateDirectories: true)
         let config: [String: Any] = [
@@ -353,37 +411,69 @@ private extension AdapterFiles {
         ]
         let configData = try JSONSerialization.data(withJSONObject: config, options: [.prettyPrinted, .sortedKeys])
         try configData.write(to: adapterDirectory.appendingPathComponent("adapter_config.json"), options: .atomic)
-        let checkpoint = adapterDirectory.appendingPathComponent("checkpoint.json")
-        var step = 0
-        if let data = try? Data(contentsOf: checkpoint),
-           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let value = object["step"] as? Int
-        {
-            step = value
+        let weights = adapterDirectory.appendingPathComponent("adapters.safetensors")
+        // A save interrupted by a crash leaves its temporary file beside the
+        // checkpoint; the checkpoint it was replacing is still the last valid
+        // one, and the temporary file is never it.
+        let contents = (try? FileManager.default.contentsOfDirectory(
+            at: adapterDirectory,
+            includingPropertiesForKeys: nil
+        )) ?? []
+        for url in contents where url.lastPathComponent.hasPrefix(".adapters-") {
+            try? FileManager.default.removeItem(at: url)
+        }
+        let checkpoint = checkpoint(at: weights, directory: adapterDirectory)
+        if checkpoint.step > 0, FileManager.default.fileExists(atPath: weights.path) {
+            return AdapterFiles(
+                step: checkpoint.step,
+                lossSum: checkpoint.lossSum,
+                lossCount: checkpoint.lossCount,
+                adaptersURL: weights
+            )
         }
         let parentWeights = parentAdapterDirectory
             .map { $0.appendingPathComponent("adapters.safetensors") }
             .flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil }
-        if step > 0 {
-            let weights = adapterDirectory.appendingPathComponent("adapters.safetensors")
-            if FileManager.default.fileExists(atPath: weights.path) {
-                return AdapterFiles(step: step, adaptersURL: weights)
-            }
+        if parentWeights != nil {
+            try? FileManager.default.removeItem(at: weights)
         }
-        if let parentWeights {
-            try? FileManager.default.removeItem(at: adapterDirectory.appendingPathComponent("adapters.safetensors"))
-            _ = parentWeights
-        }
-        _ = examples
-        return AdapterFiles(step: step, adaptersURL: adapterDirectory.appendingPathComponent("adapters.safetensors"))
+        return AdapterFiles(step: 0, lossSum: 0, lossCount: 0, adaptersURL: weights)
     }
 
-    static func finish(_ files: AdapterFiles) throws {
-        let checkpoint = files.adaptersURL.deletingLastPathComponent().appendingPathComponent("checkpoint.json")
-        let data = try JSONSerialization.data(
-            withJSONObject: ["step": files.step],
-            options: [.prettyPrinted, .sortedKeys]
+    /// The step a checkpoint holds lives in its safetensors metadata. An
+    /// adapter written before that carried a `checkpoint.json` beside it, so
+    /// fall back to the file for those.
+    static func checkpoint(at weights: URL, directory: URL) -> (step: Int, lossSum: Float, lossCount: Int) {
+        if let loaded = try? loadArraysAndMetadata(url: weights),
+           let step = loaded.1["step"].flatMap(Int.init)
+        {
+            return (
+                step,
+                loaded.1["loss"].flatMap(Float.init) ?? 0,
+                loaded.1["count"].flatMap(Int.init) ?? 0
+            )
+        }
+        let marker = directory.appendingPathComponent("checkpoint.json")
+        guard let data = try? Data(contentsOf: marker),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let step = object["step"] as? Int
+        else { return (0, 0, 0) }
+        return (
+            step,
+            (object["loss"] as? NSNumber)?.floatValue ?? 0,
+            (object["count"] as? NSNumber)?.intValue ?? 0
         )
-        try data.write(to: checkpoint, options: .atomic)
+    }
+}
+
+extension ModelRuntime {
+    /// The step an adapter directory resumes from, or zero when it holds no
+    /// checkpoint. The trainer reads it to decide whether an interrupted
+    /// session can continue.
+    public static func adapterStep(at directory: URL) -> Int {
+        AdapterFiles.checkpoint(
+            at: directory.appendingPathComponent("adapters.safetensors"),
+            directory: directory
+        ).step
     }
 }

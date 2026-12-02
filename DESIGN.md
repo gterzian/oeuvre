@@ -301,14 +301,20 @@ shape a session decodes with, and the state the prefill returns carries the
 prompt's M-RoPE anchor into the turn. What remains is the recurrent state the
 linear-attention layers keep for each turn position, linear in the turn: the
 prompt is context, not graph, so the LoRA gradients reach the model through
-the turn's positions only. LoRA weights are written
-atomically every `checkpointEverySteps` steps and once more at the last
-completed step; a session resumes from its latest checkpoint. A step is one
-blocking GPU call, so cancellation is observed at the next step boundary: a
-stopped session keeps its checkpoint but is not promoted to candidate. Quitting waits briefly for
-that boundary, and when it does not arrive the process leaves without running
-MLX's static destructors, because releasing the Metal device under a step in
-flight crashes in the command encoder. The last checkpoint becomes a
+the turn's positions only. LoRA weights are written every
+`checkpointEverySteps` steps and once more at the last completed step. Each
+checkpoint is one file: the weights carry the
+step they hold, the running loss sum and the example count in their
+safetensors metadata, and the file is written beside the checkpoint and moved
+over it, so an interrupted save leaves the previous checkpoint intact. Beside
+it, `session.json` records the runs the session's examples came from, so a
+session that crashes or yields to a task resumes from its last checkpoint on
+the next start or when no task runs, and the examples before that step are
+not offered again. A step is one blocking GPU call, so cancellation is
+observed at the next step boundary; quitting waits briefly for that boundary,
+and when it does not arrive the process leaves without running MLX's static
+destructors, because releasing the Metal device under a step in flight crashes
+in the command encoder. A finished session's last checkpoint becomes a
 candidate adapter with a manifest recording the base model, parent, experience
 hash, hyperparameters, system prompt, grid and window settings.
 

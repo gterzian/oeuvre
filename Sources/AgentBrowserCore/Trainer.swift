@@ -146,33 +146,64 @@ final class Trainer: @unchecked Sendable {
                 try? await Task.sleep(for: .seconds(30))
                 continue
             }
-            let examples = collectExamples(settings)
-            if examples.count < settings.trainingSessionExamples {
-                set(state: "waiting", message: "\(examples.count)/\(settings.trainingSessionExamples) new examples.")
+            // An interrupted session resumes before new examples are collected:
+            // the runs it was training on are recorded beside its checkpoint,
+            // and the examples before the checkpoint are not offered again.
+            if let resumed = resumedSession() {
+                await runSession(resumed, settings: settings)
+                continue
+            }
+            let collected = collectExamples(settings)
+            if collected.examples.count < settings.trainingSessionExamples {
+                set(
+                    state: "waiting",
+                    message: "\(collected.examples.count)/\(settings.trainingSessionExamples) new examples.")
                 try? await Task.sleep(for: .seconds(10))
                 continue
             }
-            await runSession(examples: examples, settings: settings)
+            await runSession(newSession(collected, settings: settings), settings: settings)
         }
     }
 
-    private func runSession(examples: [TrainingExample], settings: AgentSettings) async {
+    /// One session's inputs. A fresh session builds it from the examples it
+    /// just collected; a resumed one rebuilds the examples from the runs its
+    /// checkpoint recorded and continues from the step the weights hold.
+    private struct TrainingSession {
+        var id: String
+        var directory: URL
+        var manifest: AdapterManifest
+        var examples: [TrainingExample]
+        var runs: [URL]
+        var passes: Int
+        var checkpointEvery: Int
+        var initialStep: Int
+    }
+
+    private struct CollectedExamples {
+        var examples: [TrainingExample] = []
+        var runs: [URL] = []
+    }
+
+    /// What a session needs to be resumed after a crash: the runs its examples
+    /// came from, in collection order, and the shape of the session.
+    private struct SessionRecord: Codable {
+        var runs: [String]
+        var exampleCount: Int
+        var passes: Int
+        var checkpointEvery: Int
+        var recentCaptures: Int
+    }
+
+    private func newSession(_ collected: CollectedExamples, settings: AgentSettings) -> TrainingSession {
         let id = "candidate-\(Int(Date().timeIntervalSince1970))"
         let parent = adapterStore.activeID
         let directory = AppPaths.adapters.appendingPathComponent(id, isDirectory: true)
-        sessionStartedAt = Date()
         let passes = max(1, settings.trainingPasses)
-        let sessionExamples = (0 ..< passes).flatMap { _ in examples }
-        let scope =
-            passes > 1
-            ? "\(examples.count) examples \(passes) times each"
-            : "\(examples.count) examples"
-        set(state: "training", message: "Training \(scope) from \(parent ?? "base").")
         let manifest = AdapterManifest(
             id: id,
             baseModel: runtime.modelName,
             parentAdapter: parent,
-            experienceHash: hash(of: examples),
+            experienceHash: hash(of: collected.examples),
             hyperparameters: [
                 "rank": "8",
                 "scale": "2",
@@ -180,23 +211,54 @@ final class Trainer: @unchecked Sendable {
                 "batch_size": "\(settings.trainingBatchSize)",
                 "passes": "\(passes)",
             ],
-            systemPrompt: examples.first?.systemPrompt ?? "",
-            gridColumns: examples.first?.gridColumns ?? 0,
-            gridRows: examples.first?.gridRows ?? 0,
-            viewportWidth: examples.first?.viewportWidth ?? 0,
-            viewportHeight: examples.first?.viewportHeight ?? 0,
+            systemPrompt: collected.examples.first?.systemPrompt ?? "",
+            gridColumns: collected.examples.first?.gridColumns ?? 0,
+            gridRows: collected.examples.first?.gridRows ?? 0,
+            viewportWidth: collected.examples.first?.viewportWidth ?? 0,
+            viewportHeight: collected.examples.first?.viewportHeight ?? 0,
             recentCaptures: settings.recentCaptures,
             createdAt: Date(),
             status: "training"
         )
-        adapterStore.write(manifest)
+        return TrainingSession(
+            id: id,
+            directory: directory,
+            manifest: manifest,
+            examples: collected.examples,
+            runs: collected.runs,
+            passes: passes,
+            checkpointEvery: settings.checkpointEverySteps,
+            initialStep: 0
+        )
+    }
+
+    private func runSession(_ session: TrainingSession, settings: AgentSettings) async {
+        let id = session.id
+        let directory = session.directory
+        sessionStartedAt = Date()
+        let scope =
+            session.passes > 1
+            ? "\(session.examples.count) examples \(session.passes) times each"
+            : "\(session.examples.count) examples"
+        let resume = session.initialStep > 0
+        set(
+            state: "training",
+            step: session.initialStep,
+            adapter: id,
+            message: resume
+                ? "Resuming \(scope) from \(session.manifest.parentAdapter ?? "base") at step \(session.initialStep)."
+                : "Training \(scope) from \(session.manifest.parentAdapter ?? "base")."
+        )
+        adapterStore.write(session.manifest)
+        writeSession(session)
+        let sessionExamples = (0 ..< max(1, session.passes)).flatMap { _ in session.examples }
         do {
-            try await runtime.train(
+            let result = try await runtime.train(
                 examples: sessionExamples,
                 adapterDirectory: directory,
-                parentAdapterDirectory: parent.flatMap { adapterStore.directory(for: $0) },
+                parentAdapterDirectory: session.manifest.parentAdapter.flatMap { adapterStore.directory(for: $0) },
                 configuration: TrainingConfiguration(
-                    checkpointEvery: settings.checkpointEverySteps,
+                    checkpointEvery: session.checkpointEvery,
                     tools: BrowserPrompt.tools
                 ),
                 shouldStop: { [activity] in activity.isRunning || Task.isCancelled },
@@ -216,28 +278,111 @@ final class Trainer: @unchecked Sendable {
                     )
                 }
             )
+            adapterStore.addSteps(result.finalStep - result.initialStep)
             if activity.isRunning {
                 set(state: "paused", adapter: id, message: "Checkpoint saved; resumes when idle.")
                 return
             }
-            adapterStore.addSteps(latestStep)
-            // A cancelled session is not a finished one: its adapter holds the
-            // steps it got through, and the store must not offer it.
+            // A cancelled session is not a finished one, but it is not lost
+            // either: its record stays beside the checkpoint, and the next
+            // start resumes it from the step the weights hold.
             if Task.isCancelled {
-                var stopped = manifest
-                stopped.status = "stopped"
-                adapterStore.write(stopped)
-                set(state: "stopped", adapter: id, message: "Stopped at a step boundary; checkpoint saved.")
+                set(state: "stopped", adapter: id, message: "Stopped at a step boundary; resumes next start.")
                 return
             }
             adapterStore.promoteCandidate(id: id)
-            var finished = manifest
+            var finished = session.manifest
             finished.status = "candidate"
             adapterStore.write(finished)
+            removeSession(in: directory)
             set(state: "candidate", adapter: id, message: "Candidate adapter ready for evaluation.")
         } catch {
+            // A throw is something the same weights will hit again, unlike a
+            // crash, so the session is closed rather than left to be resumed.
+            var failed = session.manifest
+            failed.status = "stopped"
+            adapterStore.write(failed)
+            removeSession(in: directory)
             set(state: "stopped", message: "Training failed: \(error.localizedDescription)")
         }
+    }
+
+    /// A manifest still marked `training` names a session that did not finish.
+    /// Its record rebuilds the examples from the same runs in the same order;
+    /// if the record or the runs are gone, the session cannot be continued and
+    /// is marked stopped so it does not hold the trainer up.
+    private func resumedSession() -> TrainingSession? {
+        let directories = (try? FileManager.default.contentsOfDirectory(
+            at: AppPaths.adapters,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        for directory in directories.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let id = directory.lastPathComponent
+            guard let manifest = adapterStore.manifest(for: id), manifest.status == "training" else {
+                continue
+            }
+            let initialStep = ModelRuntime.adapterStep(at: directory)
+            let record = sessionRecord(in: directory)
+            let examples = record.map(examples(from:)) ?? []
+            guard initialStep > 0, !examples.isEmpty, let record else {
+                var abandoned = manifest
+                abandoned.status = "stopped"
+                adapterStore.write(abandoned)
+                removeSession(in: directory)
+                continue
+            }
+            return TrainingSession(
+                id: id,
+                directory: directory,
+                manifest: manifest,
+                examples: examples,
+                runs: record.runs.map { URL(fileURLWithPath: $0) },
+                passes: record.passes,
+                checkpointEvery: record.checkpointEvery,
+                initialStep: initialStep
+            )
+        }
+        return nil
+    }
+
+    private func examples(from record: SessionRecord) -> [TrainingExample] {
+        var sessionSettings = settings.settings
+        sessionSettings.recentCaptures = record.recentCaptures
+        var examples: [TrainingExample] = []
+        for path in record.runs {
+            guard let loaded = ConversationStore.load(from: URL(fileURLWithPath: path)) else {
+                return []
+            }
+            examples.append(contentsOf: trainingExamples(from: loaded.1, settings: sessionSettings))
+        }
+        guard examples.count == record.exampleCount else { return [] }
+        return examples
+    }
+
+    private func writeSession(_ session: TrainingSession) {
+        let record = SessionRecord(
+            runs: session.runs.map(\.path),
+            exampleCount: session.examples.count,
+            passes: session.passes,
+            checkpointEvery: session.checkpointEvery,
+            recentCaptures: session.manifest.recentCaptures
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? encoder.encode(record) {
+            try? FS.atomicWrite(data, to: session.directory.appendingPathComponent("session.json"))
+        }
+    }
+
+    private func sessionRecord(in directory: URL) -> SessionRecord? {
+        let url = directory.appendingPathComponent("session.json")
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(SessionRecord.self, from: data)
+    }
+
+    private func removeSession(in directory: URL) {
+        try? FileManager.default.removeItem(at: directory.appendingPathComponent("session.json"))
     }
 
     /// A comparison is written after both of its runs are rated, which is after
@@ -258,7 +403,7 @@ final class Trainer: @unchecked Sendable {
         }
     }
 
-    private func collectExamples(_ settings: AgentSettings) -> [TrainingExample] {
+    private func collectExamples(_ settings: AgentSettings) -> CollectedExamples {
         let experienceURL = AppPaths.adapters.appendingPathComponent("experience.json")
         var processed = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: experienceURL))) ?? []
         let processedSet = Set(processed)
@@ -267,7 +412,7 @@ final class Trainer: @unchecked Sendable {
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ))?.sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
-        var examples: [TrainingExample] = []
+        var collected = CollectedExamples()
         for run in runs {
             guard !processedSet.contains(run.path) else { continue }
             let ratingURL = run.appendingPathComponent("rating.json")
@@ -289,12 +434,15 @@ final class Trainer: @unchecked Sendable {
             }
             guard score >= 50 else { continue }
             guard let record, !hasMissedClick(record) else { continue }
-            examples.append(contentsOf: trainingExamples(from: record, settings: settings))
+            let examples = trainingExamples(from: record, settings: settings)
+            guard !examples.isEmpty else { continue }
+            collected.examples.append(contentsOf: examples)
+            collected.runs.append(run)
         }
         if let data = try? JSONEncoder().encode(processed) {
             try? FS.atomicWrite(data, to: experienceURL)
         }
-        return examples
+        return collected
     }
 
     private func trainingExamples(from record: ConversationRecord, settings: AgentSettings) -> [TrainingExample] {
