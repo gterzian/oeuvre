@@ -148,7 +148,9 @@ A run directory carries the evidence its rating is made from:
 Training is off unless `trainingEnabled` is true in the data directory's
 `settings.json` or the app is started with `--training`. A session starts when
 the trainer finds at least `trainingSessionExamples` new examples and no task
-is running. One example is one step.
+is running. One example is one step, and a session goes over its examples
+`trainingPasses` times, so forty examples over three passes is 120 optimizer
+updates from one verified set.
 
 A step's cost is the sequence the example presents: the system prompt, the
 history and the captures. Training renders captures at the session's
@@ -161,10 +163,17 @@ count multiplies the image tokens of the prefill. Each step logs
 the assistant turn the loss covers. The window is only prefilled, so `turn`,
 not `tokens`, is what the backward pass holds.
 
-Measured on the fixture: a 2541-token window with a 181-token turn peaks at
-4.5 GB (`active` 2120 MB, `cache` at its 512 MB ceiling) and takes 17 to 25
-seconds per example, against 16.7 GB and around 150 seconds for the same window
-forwarded whole.
+The first 40-example teacher session: windows of 2541 to 3324 tokens with turns
+of 166 to 218 positions, peak 5530 MB (`active` 2120 MB, `cache` at its 512 MB
+ceiling), 17 to 28 seconds per step, 16.5 minutes for the session — against
+16.7 GB and around 150 seconds per step for the same windows forwarded whole.
+
+That session is also how the loss reads: the running mean fell from 1.69 to
+1.14, and per example the same turn position in each of the ten runs fell
+monotonically (first turn 1.69 to 1.02, fourth 1.18 to 0.87). Comparing the
+same position across runs is what separates the loss moving from the examples
+getting easier, since each run is the same page and task shape with another
+name.
 
 ### Teacher runs
 

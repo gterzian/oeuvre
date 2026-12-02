@@ -130,6 +130,7 @@ final class Trainer: @unchecked Sendable {
     private func loop() async {
         while !Task.isCancelled {
             let settings = self.settings.settings
+            collectComparisons(settings)
             if !settings.trainingEnabled {
                 set(state: "off", message: "Trainer is off in settings.")
                 try? await Task.sleep(for: .seconds(10))
@@ -160,7 +161,13 @@ final class Trainer: @unchecked Sendable {
         let parent = adapterStore.activeID
         let directory = AppPaths.adapters.appendingPathComponent(id, isDirectory: true)
         sessionStartedAt = Date()
-        set(state: "training", message: "Training \(examples.count) examples from \(parent ?? "base").")
+        let passes = max(1, settings.trainingPasses)
+        let sessionExamples = (0 ..< passes).flatMap { _ in examples }
+        let scope =
+            passes > 1
+            ? "\(examples.count) examples \(passes) times each"
+            : "\(examples.count) examples"
+        set(state: "training", message: "Training \(scope) from \(parent ?? "base").")
         let manifest = AdapterManifest(
             id: id,
             baseModel: runtime.modelName,
@@ -171,6 +178,7 @@ final class Trainer: @unchecked Sendable {
                 "scale": "2",
                 "learning_rate": "1e-5",
                 "batch_size": "\(settings.trainingBatchSize)",
+                "passes": "\(passes)",
             ],
             systemPrompt: examples.first?.systemPrompt ?? "",
             gridColumns: examples.first?.gridColumns ?? 0,
@@ -184,7 +192,7 @@ final class Trainer: @unchecked Sendable {
         adapterStore.write(manifest)
         do {
             try await runtime.train(
-                examples: examples,
+                examples: sessionExamples,
                 adapterDirectory: directory,
                 parentAdapterDirectory: parent.flatMap { adapterStore.directory(for: $0) },
                 configuration: TrainingConfiguration(
@@ -232,6 +240,24 @@ final class Trainer: @unchecked Sendable {
         }
     }
 
+    /// A comparison is written after both of its runs are rated, which is after
+    /// the trainer collected them, so it cannot ride on example collection:
+    /// every run is checked for one on each cycle instead, and the store ignores
+    /// a comparison it has already counted. A comparison says which of two runs
+    /// is better, not whether either succeeded, so it is read whatever the
+    /// ratings say.
+    private func collectComparisons(_ settings: AgentSettings) {
+        guard adapterStore.candidateID != nil else { return }
+        let runs = (try? FileManager.default.contentsOfDirectory(
+            at: AppPaths.trajectories,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        for run in runs {
+            adapterStore.noteComparison(run: run, settings: settings)
+        }
+    }
+
     private func collectExamples(_ settings: AgentSettings) -> [TrainingExample] {
         let experienceURL = AppPaths.adapters.appendingPathComponent("experience.json")
         var processed = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: experienceURL))) ?? []
@@ -261,9 +287,6 @@ final class Trainer: @unchecked Sendable {
             if !isSynthetic, !isTeacher, let record {
                 adapterStore.noteRating(run: run, record: record, score: score, settings: settings)
             }
-            // A paired comparison is evidence about two adapters, not about the
-            // page's checks, so it is read whether or not the run succeeded.
-            adapterStore.noteComparison(run: run, settings: settings)
             guard score >= 50 else { continue }
             guard let record, !hasMissedClick(record) else { continue }
             examples.append(contentsOf: trainingExamples(from: record, settings: settings))

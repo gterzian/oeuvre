@@ -59,6 +59,11 @@ struct AgentSettings: Codable, Sendable {
     var maxDataDirectoryMegabytes: Int = 4_096
     var maxConsecutiveDiscards: Int = 3
     var trainingSessionExamples: Int = 128
+    /// How many times a session goes over the examples it collected. One pass
+    /// is one optimizer update per example, which is very little at LoRA's
+    /// learning rates; a session over the same set again is how the policy gets
+    /// more than forty updates out of forty verified examples.
+    var trainingPasses: Int = 1
     var trainingBatchSize: Int = 1
     var checkpointEverySteps: Int = 20
     var candidateEvaluationRuns: Int = 8

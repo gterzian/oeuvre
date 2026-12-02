@@ -278,9 +278,11 @@ active/candidate comparison.
 The trainer watches the trajectories directory. It takes steps on the base
 model the loop has loaded, holds optimizer state only while training, and
 yields after the current step when a task starts. A session starts when at
-least `trainingSessionExamples` new examples exist, trains each of them once —
-one optimizer update per example — and records them as consumed, so an example
-trains once and an earlier set is never revisited. One example is one
+least `trainingSessionExamples` new examples exist, trains them
+`trainingPasses` times — one optimizer update per example per pass — and
+records them as consumed, so a session revisits its own set and an earlier set
+is never collected again. A pass is cheap against the cost of verifying more
+examples, which is why the count is a setting rather than a new data hunt. One example is one
 conversation prepared twice: once with the assistant turn and once without it,
 so the prompt render gives the token where the assistant turn begins. The turn
 is rendered by the same template, with `BrowserPrompt.tools`, so it carries
@@ -380,8 +382,9 @@ pushed formal-web commit.
 - What default and upper bound fit `max_ms`?
 - Does a task continue when the CDP client disconnects?
 - How many image tokens does one capture cost at the default viewport?
-- How does a step's cost scale with the turn's length on a real set, now that a
-  turn's linear-attention state is what the backward pass holds?
+- How does a step's cost grow with a turn of several hundred positions, now that
+  the linear-attention state per position is the only term the backward pass
+  keeps? Turns of 166 to 218 positions peak between 4.6 and 5.5 GB.
 - How many rated runs before the model completes the easy starter tasks?
 - Which selection rules and hyperparameters give the largest gain?
 - How many evaluation runs and which margin make a reliable promotion?
