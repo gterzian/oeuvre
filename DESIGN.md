@@ -78,7 +78,7 @@ it.
 
 ## Agent loop
 
-The loop is Swift code. It runs Qwen3.5-4B-MLX-4bit through MLX Swift, with an
+The loop is Swift code. It runs Qwen3.5-2B-6bit through MLX Swift, with an
 optional LoRA adapter chosen in settings. The conversation is rendered through
 the model's chat template together with the browser tool declarations. The
 loop parses tool calls, asks the harness to apply them, appends the results and
@@ -192,13 +192,16 @@ when a required check fails.
 The endpoint starts only when `--cdp-port` is passed. The agent tab is a page
 target. The standard `Page`, `Runtime`, `Input`, `DOM` and `Accessibility`
 methods operate on it through the automation host. The added `Agent` domain
-offers `startTask`, `sendMessage`, `stopTask` and `getState`, and emits
-`stepAdded` and `taskFinished`. The prompt command uses this domain over the
-same connection as the standard methods.
+offers `startTask`, `act`, `finishTask`, `sendMessage`, `stopTask` and
+`getState`, and emits `stepAdded` and `taskFinished`. `startTask` takes
+`teacher`, which opens the task without the model loop, and `adapter`, which
+pins the adapter for the run so one task can be run once per adapter and the
+two runs compared. The prompt command uses this domain over the same connection
+as the standard methods.
 
 ## Local model and fine-tuning loop
 
-The model is Qwen3.5-4B-MLX-4bit. The app adds MLX Swift and can train through
+The model is Qwen3.5-2B-6bit. The app adds MLX Swift and can train through
 LoRA. Training is enabled with `--training`, which the test skill passes when
 `AGENT_BROWSER_TRAINING` is set.
 
@@ -207,22 +210,96 @@ writes web apps and tasks, launches and prompts, verifies and rates. Training
 is a property of the app; the ordinary testing work is the experience the app
 trains on.
 
+The apps and tasks are written to Krug's *Don't Make Me Think*: one obvious
+next action per screen, a label beside its control, no two controls that would
+both satisfy the task, visible state, immediate feedback in the page's own
+words, and errors that say what to do next. That standard is what lets an
+absolute score mean anything here. The reward is a coding agent reading pixels
+and an app log; a page that leaves the next action ambiguous makes the score
+measure the page rather than the agent. It is also the human preference the
+rating stands in for: a person satisfices, taking the first plausible action,
+so a page that follows the standard is one where the first plausible action is
+the correct one, and the agent's score then measures its reading of the screen
+and its control of the pointer. A page that breaks the standard is an app bug:
+it is fixed or dropped, and its runs are neither rated nor trained on. The
+rules are in `examples/README.md`. Only the grid alignment is checked
+mechanically so far; a compliance pair — the same task on a page that follows
+the standard and on one that does not, where the rating has to prefer the
+first — is the calibration still missing.
+
+A run now carries two readings. `rating.json` is written in context, with the
+app log and the trajectory in front of it, and it is what the trainer reads.
+`frame-rating.json` is written by the `agent-browser-rate` skill from the task
+and the run's first and last capture alone, in a fresh context with no tools:
+the same information the policy had. The second is the one that can be
+compared across pages, because it depends on nothing but the frames. They are
+kept side by side until they agree on a sample; where they disagree, the
+in-context rating used evidence the policy could not see.
+
+Two runs of one task can also be put side by side for the rater, which answers
+which of the two better shows the task done rather than scoring either alone.
+That answer is written as a signed delta in rating points, the magnitudes fixed
+by the skill and not by the rater. It is the shape a promotion margin wants,
+because a free 0-100 clusters near the top and cannot separate two good runs.
+A task is run once per adapter — `Agent.startTask` takes a pinned adapter for
+that — and the delta lands in the candidate's run, where the trainer reads it
+when it collects the run. Promotion then takes its margin from the
+comparisons: the candidate still has to succeed on its own ratings, and the
+mean delta over `candidateEvaluationRuns` pairs has to clear `candidateMargin`.
+Without pairs the rating means decide, so an old-style evaluation still works.
+
 A trajectory is the complete record of a run: system prompt, messages, tool
 calls, results, captures, the web app log, task, seed, site label, adapter and
 rating. A training example is one step: the window the model received and the
-reply it generated. Runs scoring 50 or higher supply examples; among successful
-runs of one task and seed, the highest score enters first and the shortest wins
-a tie; a step enters when its actions were delivered and its pointer events
-landed on interactive elements.
+assistant turn it produced, including the `<think>` trace and the structured
+tool call. The target is rendered by the same chat template and tool schemas
+the session uses, so the model learns the XML function-call dialect it is asked
+for rather than a format that appears only in the targets. Runs scoring 50 or
+higher supply examples, and a run is dropped whole when any batch pressed on
+nothing. The rating reaches the trainer as a gate and a per-run choice, not as
+a weight: nothing ranks two runs of the same task against each other, nothing
+scales a turn's loss by its score, and nothing trains on a run that scored
+below 50 — so ten teacher runs of one task supply ten sets of examples and a
+100 and a 60 teach the same thing. Scaling a turn's loss by its score is not a
+way to make the score a weight either: the optimizer is Adam, whose update is
+invariant to the overall scale of a gradient, so the score can only select or
+rank examples until the update rule changes.
+
+The coding agent can also drive a run itself through `scripts/teacher.mjs`.
+`Agent.startTask` with `teacher: true` opens the task without the model loop,
+and `Agent.act` submits one batch through the same `ActionPlayer` and
+`CaptureService` path the model uses, so the recorded pointer, result line and
+capture are the harness's own. The batch carries the grounded `thinking` text
+that reads the capture and the previous result line and names the next embodied
+step; that text is the reasoning half of the example. A teacher conversation is
+marked `teacher`, so its rating supplies examples without moving the
+active/candidate comparison.
 
 The trainer watches the trajectories directory. It takes steps on the base
 model the loop has loaded, holds optimizer state only while training, and
-yields after the current step when a task starts. A session starts when enough
-new examples exist, mixes them with older examples, and ends after the set
-number of passes. One example is one conversation prepared once: the prompt is
-prepared with its captures, and the loss mask starts where the assistant turn
-begins, which the chat template measures on its own — preparing the same
-captures a second time only repeated the image work. LoRA weights are written
+yields after the current step when a task starts. A session starts when at
+least `trainingSessionExamples` new examples exist, trains each of them once —
+one optimizer update per example — and records them as consumed, so an example
+trains once and an earlier set is never revisited. One example is one
+conversation prepared twice: once with the assistant turn and once without it,
+so the prompt render gives the token where the assistant turn begins. The turn
+is rendered by the same template, with `BrowserPrompt.tools`, so it carries
+the `<think>` block and the XML function-call dialect the session asks for.
+Preparing the prompt a second time repeats the image work; a template-aware
+turn measurement can recover that if it becomes the bottleneck.
+
+A step prefills the prompt into a KV cache in evaluation mode and then walks
+the turn one token at a time inside a single gradient trace. Nothing in the
+window is forwarded as one long query: while gradients are traced, MLX routes
+every attention call to its unfused path, whose scores are `[heads, L, L]`,
+and a loss over the whole window materializes `[L, vocab]` logits; together
+those cost more than the machine has at the windows these examples present.
+A one-token query keeps the scores at `[heads, 1, L]`, which is also the causal
+shape a session decodes with, and the state the prefill returns carries the
+prompt's M-RoPE anchor into the turn. What remains is the recurrent state the
+linear-attention layers keep for each turn position, linear in the turn: the
+prompt is context, not graph, so the LoRA gradients reach the model through
+the turn's positions only. LoRA weights are written
 atomically every `checkpointEverySteps` steps and once more at the last
 completed step; a session resumes from its latest checkpoint. A step is one
 blocking GPU call, so cancellation is observed at the next step boundary: a
@@ -233,12 +310,29 @@ flight crashes in the command encoder. The last checkpoint becomes a
 candidate adapter with a manifest recording the base model, parent, experience
 hash, hyperparameters, system prompt, grid and window settings.
 
+Trajectories reach the trainer from two sources, and they are the two arms of
+the loop. A teacher run is written by the coding agent driving the harness, so
+the up-front set distils a stronger model into the policy: it teaches the
+environment itself — the grid, the pointer, the result lines, the call
+format — and its rating never moves the adapter comparison. A run the loop
+performed itself is the self-improvement arm: the coding agent rates it from
+the app log, and a run that reaches a success becomes an example at a later
+session, because a model run carries no `teacher` flag. Both arms pass the
+same filter — a score of 50 and no batch that pressed on nothing — so a run is
+kept or dropped whole, and nothing yet feeds a run's evaluation back to the
+choice of task; that choice is the coding agent's.
+
 When a task starts, the app assigns the active adapter or, with a set
 probability, the candidate. A candidate run on a site it never trained on is
 an evaluation run. The app promotes the candidate when it has enough evaluation
-runs, when its mean rating beats the active adapter by the margin, and when no
-run scored 0. Otherwise it discards the candidate. The adapter store keeps
-every promoted adapter and its manifest.
+runs, when its mean rating is at least a success (50), when it beats the active
+adapter by `candidateMargin`, which is a share of the 0-100 scale (0.05 is five
+points), and when no run scored 0. Where paired comparisons exist, that margin
+is decided by them rather than by the rating means: a preference is the only
+signal that can separate two runs that both succeed, and a rating mean over a
+handful of runs cannot. A pair still being collected neither promotes nor
+discards. Otherwise it discards the
+candidate. The adapter store keeps every promoted adapter and its manifest.
 
 The trainer's budget is a maximum number of steps, a maximum data-directory
 size and a maximum number of consecutive discards. The progress view shows the
@@ -286,13 +380,18 @@ pushed formal-web commit.
 - What default and upper bound fit `max_ms`?
 - Does a task continue when the CDP client disconnects?
 - How many image tokens does one capture cost at the default viewport?
-- How much memory does LoRA training with captures need, and how many steps
-  per minute does the target Mac sustain?
+- How does a step's cost scale with the turn's length on a real set, now that a
+  turn's linear-attention state is what the backward pass holds?
 - How many rated runs before the model completes the easy starter tasks?
 - Which selection rules and hyperparameters give the largest gain?
 - How many evaluation runs and which margin make a reliable promotion?
 - Which share of older examples keeps earlier skills from fading?
 - When does training on pairs of successful and failed runs add value?
+- Does dropping a whole run for one batch that pressed on nothing cost more
+  self-generated data than it protects? A near-miss run's other turns are good.
+- Would a required evidence contract — every control emits an id'd focus, input
+  and click, every task ends in one named completion entry — make pages
+  comparable without a rater at all?
 - How closely do coding-agent ratings agree with the person's?
 - Does a rating need the captures, or do the log and notes suffice?
 - Does thinking pay for its generation time?

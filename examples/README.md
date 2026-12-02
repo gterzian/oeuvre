@@ -4,6 +4,29 @@
 field, one checkbox and a submit button. Its app log records a `submitted`
 entry with the typed name and the checkbox state.
 
+## Design rules
+
+A page is written to Krug's *Don't Make Me Think*, because the rating is
+calibrated against the page, not only against the task:
+
+- one obvious next action per screen, named as the action it performs;
+- a label beside every control, and one control does one thing;
+- no two controls that would both satisfy the task;
+- state is visible — a ticked box, a focused field, a disabled button and an
+  error look different from their counterparts;
+- every press is answered in the page's own words: a result line, an error
+  that says what to do next, never a dead end;
+- the task's completion is visible on the screen, not only in the log: a rating
+  made from the last capture alone has to be able to see it;
+- targets align with the grid, so a cell centre reaches the control. `scripts/cells`
+  reports the element each cell centre reaches and `--expect <cell>=<fragment>`
+  fails on a mismatch, but its `y` is unreliable for `<input>` and `<button>`
+  (README, known limits), so confirm those by pressing a cell centre in a
+  teacher batch.
+
+A page that fails a rule is fixed before it is used: its runs are neither
+rated nor trained on. `hello/` is the reference.
+
 Install it into the data directory (`.data/` in the repository by default):
 
 ```bash

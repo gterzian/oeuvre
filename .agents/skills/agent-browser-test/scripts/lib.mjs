@@ -125,7 +125,7 @@ export async function ensureApp() {
   const log = join(dataRoot, "app.log");
   await mkdir(dataRoot, { recursive: true });
   const model = process.env.AGENT_BROWSER_MODEL
-    || join(homedir(), "Projects", "Models", "Qwen3.5-4B-MLX-4bit");
+    || join(homedir(), "Projects", "Models", "Qwen3.5-2B-6bit");
   const training = Boolean(process.env.AGENT_BROWSER_TRAINING);
 
   // LaunchServices starts the app outside this sandbox. That matters for

@@ -19,10 +19,18 @@ final class AgentLoop: @unchecked Sendable {
     private let captureService: CaptureService
     private let settings: AgentSettings
     private let entries: EntryStore
+    private let teacher: Bool
     private let lock = NSLock()
     private var runTask: Task<Void, Never>?
     private var stopRequested = false
     private var pendingPersonMessages: [String] = []
+    private var pendingTeacherBatches: [TeacherBatch] = []
+
+    private struct TeacherBatch {
+        var actions: [[String: Any]]
+        var note: String
+        var thinking: String
+    }
     private var status: TaskStatus
     private var finalReply: String
     private var captureIndex = 0
@@ -40,7 +48,8 @@ final class AgentLoop: @unchecked Sendable {
         engine: EngineBridge,
         captureService: CaptureService,
         settings: AgentSettings,
-        entries: EntryStore
+        entries: EntryStore,
+        teacher: Bool = false
     ) {
         self.conversation = conversation
         self.runtime = runtime
@@ -48,6 +57,7 @@ final class AgentLoop: @unchecked Sendable {
         self.captureService = captureService
         self.settings = settings
         self.entries = entries
+        self.teacher = teacher
         let record = conversation.current
         self.status = record.status
         self.finalReply = record.finalReply
@@ -102,6 +112,26 @@ final class AgentLoop: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// One teacher batch. It runs through the same execution path as a model
+    /// turn, so the conversation records the real result lines and captures.
+    func submitTeacherBatch(actions: [[String: Any]], note: String, thinking: String) {
+        guard teacher else { return }
+        lock.lock()
+        pendingTeacherBatches.append(TeacherBatch(actions: actions, note: note, thinking: thinking))
+        lock.unlock()
+    }
+
+    /// Closes a teacher run with the assistant's final report. No tool call, so
+    /// it is the same shape as the model finishing a task.
+    func finishTeacher(reply: String) {
+        guard teacher else { return }
+        let step = conversation.current.stepCount
+        conversation.append(
+            StoredMessage(role: "assistant", content: reply, step: step)
+        )
+        finish(status: .finished, reply: reply)
+    }
+
     // MARK: - Loop
 
     private func run(resume: Bool) async {
@@ -113,6 +143,14 @@ final class AgentLoop: @unchecked Sendable {
             let record = conversation.current
             if !record.lastURL.isEmpty, record.lastURL != engine.url {
                 _ = engine.navigate(to: record.lastURL)
+            }
+            if teacher {
+                if !resume || record.messages.last?.isCapture != true {
+                    let capture = await captureService.captureAfterActions(step: 0)
+                    appendCapture(capture, step: 0, resultText: "Initial capture.")
+                }
+                await teacherLoop()
+                return
             }
             let adapterID = record.adapterID ?? settings.adapterID
             try await runtime.loadAdapter(
@@ -224,7 +262,8 @@ final class AgentLoop: @unchecked Sendable {
                 toolCalls: toolCalls.map {
                     StoredToolCall(name: $0.function.name, arguments: $0.function.arguments, id: $0.id)
                 },
-                step: step
+                step: step,
+                thinking: reply.thinking.nilIfEmpty
             )
             conversation.append(assistant)
             retriedWithoutThinking = false
@@ -238,61 +277,115 @@ final class AgentLoop: @unchecked Sendable {
                 return
             }
 
-            var captures: [Capture] = []
-            var resultLines: [String] = []
-            var notes: [String] = []
-            for call in toolCalls {
-                if isStopped { return }
-                recordEntry(
-                    DebugEntry(
-                        step: step,
-                        kind: .toolCall,
-                        summary: summary(of: call),
-                        toolCallsJSON: JSON.string(["name": call.function.name, "arguments": call.function.arguments.mapValues { $0.anyValue }])
-                    )
-                )
-                let result = await apply(call: call, step: step)
-                resultLines.append(contentsOf: result.resultLines)
-                if let capture = result.capture { captures.append(capture) }
-                if let note = result.note { notes.append(note) }
-                conversation.append(
-                    StoredMessage(
-                        role: "tool",
-                        content: result.resultText,
-                        toolCallID: call.id,
-                        toolName: call.function.name,
-                        step: step
-                    )
-                )
-                recordEntry(
-                    DebugEntry(
-                        step: step,
-                        kind: .toolResult,
-                        summary: result.resultText.prefix(140).description,
-                        resultText: result.resultText,
-                        capturePath: nil
-                    )
-                )
-            }
-
-            var capturePaths: [String] = []
-            if !captures.isEmpty {
-                capturePaths = appendCaptures(captures, step: step, resultText: "A capture follows.")
-            }
-            let stepRecord = StepRecord(
-                index: step,
-                note: notes.joined(separator: " "),
-                actionSummaries: resultLines,
-                resultLines: resultLines,
-                capturePaths: capturePaths,
-                timestamp: Date(),
-                duration: reply.generationTime
-            )
-            conversation.appendStep(stepRecord)
-            onStepsChanged?(conversation.current.steps)
+            await execute(calls: toolCalls, step: step, duration: reply.generationTime)
             drainPersonMessages()
             if isStopped { return }
         }
+    }
+
+    /// The teacher run waits for batches instead of calling the model. Each
+    /// batch is one assistant turn: its `thinking` reads the capture and the
+    /// previous result line, and its `act` call carries the same cells the
+    /// model would name.
+    private func teacherLoop() async {
+        while !Task.isCancelled && !isStopped {
+            let batches = takePendingTeacherBatches()
+            if batches.isEmpty {
+                try? await Task.sleep(for: .milliseconds(50))
+                continue
+            }
+            for batch in batches {
+                if Task.isCancelled || isStopped { return }
+                let step = max(1, conversation.current.stepCount + 1)
+                conversation.update { $0.turnCount = ($0.turnCount ?? 0) + 1 }
+                let arguments: [String: JSONValue] = [
+                    "actions": JSONValue.from(batch.actions),
+                    "note": JSONValue.from(batch.note),
+                ]
+                let call = ToolCall(
+                    function: .init(name: "act", arguments: arguments),
+                    id: "teacher-\(step)"
+                )
+                conversation.append(
+                    StoredMessage(
+                        role: "assistant",
+                        content: "",
+                        toolCalls: [
+                            StoredToolCall(name: "act", arguments: arguments, id: call.id)
+                        ],
+                        step: step,
+                        thinking: batch.thinking.isEmpty ? nil : batch.thinking
+                    )
+                )
+                await execute(calls: [call], step: step, duration: 0)
+            }
+        }
+    }
+
+    private func takePendingTeacherBatches() -> [TeacherBatch] {
+        lock.lock()
+        defer { lock.unlock() }
+        let batches = pendingTeacherBatches
+        pendingTeacherBatches.removeAll()
+        return batches
+    }
+
+    /// Runs one turn's tool calls and records the results. The model loop and
+    /// the teacher path share it, so a teacher example has the same messages,
+    /// result lines and captures the model would produce.
+    private func execute(calls: [ToolCall], step: Int, duration: TimeInterval) async {
+        var captures: [Capture] = []
+        var resultLines: [String] = []
+        var notes: [String] = []
+        for call in calls {
+            if isStopped { return }
+            recordEntry(
+                DebugEntry(
+                    step: step,
+                    kind: .toolCall,
+                    summary: summary(of: call),
+                    toolCallsJSON: JSON.string(["name": call.function.name, "arguments": call.function.arguments.mapValues { $0.anyValue }])
+                )
+            )
+            let result = await apply(call: call, step: step)
+            resultLines.append(contentsOf: result.resultLines)
+            if let capture = result.capture { captures.append(capture) }
+            if let note = result.note { notes.append(note) }
+            conversation.append(
+                StoredMessage(
+                    role: "tool",
+                    content: result.resultText,
+                    toolCallID: call.id,
+                    toolName: call.function.name,
+                    step: step
+                )
+            )
+            recordEntry(
+                DebugEntry(
+                    step: step,
+                    kind: .toolResult,
+                    summary: result.resultText.prefix(140).description,
+                    resultText: result.resultText,
+                    capturePath: nil
+                )
+            )
+        }
+
+        var capturePaths: [String] = []
+        if !captures.isEmpty {
+            capturePaths = appendCaptures(captures, step: step, resultText: "A capture follows.")
+        }
+        let stepRecord = StepRecord(
+            index: step,
+            note: notes.joined(separator: " "),
+            actionSummaries: resultLines,
+            resultLines: resultLines,
+            capturePaths: capturePaths,
+            timestamp: Date(),
+            duration: duration
+        )
+        conversation.appendStep(stepRecord)
+        onStepsChanged?(conversation.current.steps)
     }
 
     private struct ToolOutcome {

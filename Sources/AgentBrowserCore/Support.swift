@@ -51,7 +51,7 @@ enum AppPaths {
 struct AgentSettings: Codable, Sendable {
     var adapterID: String? = nil
     var modelDirectory: String? = nil
-    var recentCaptures: Int = 3
+    var recentCaptures: Int = 1
     var cellSizePoints: Int = 64
     var keepLowScoreCapturesDays: Int = 7
     var trainingEnabled: Bool = false
@@ -62,6 +62,8 @@ struct AgentSettings: Codable, Sendable {
     var trainingBatchSize: Int = 1
     var checkpointEverySteps: Int = 20
     var candidateEvaluationRuns: Int = 8
+    /// The share of the 0-100 rating scale the candidate's mean has to beat the
+    /// active adapter's by. A fraction, not rating points: 0.05 is five points.
     var candidateMargin: Double = 0.05
     var candidateAssignmentProbability: Double = 0.2
 

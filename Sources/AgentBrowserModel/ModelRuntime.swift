@@ -114,6 +114,31 @@ public actor ModelRuntime {
         self.configuration = configuration
     }
 
+    /// The snapshot's directory name, which is the model id the adapter
+    /// manifests record. Reading it from the loaded directory keeps the
+    /// manifest truthful when the app is pointed at another snapshot.
+    public nonisolated var modelName: String {
+        configuration.modelDirectory.lastPathComponent
+    }
+
+    /// The size the session resizes a capture to before the model sees it.
+    /// Training uses the same size so both paths present the same image
+    /// tokens.
+    public nonisolated var imageDimension: Int {
+        configuration.imageDimension
+    }
+
+    /// MLX keeps freed GPU buffers in a cache bounded by `Memory.cacheLimit`,
+    /// whose default is the device memory limit. A long session then grows to
+    /// the largest step's peak and stays there, and the OS starts compressing
+    /// memory. A bounded cache keeps the process footprint flat; the live
+    /// tensors of a step still allocate above it. A training step now holds one
+    /// token's activations at a time, so the cache only has to absorb the
+    /// prefill's image and attention buffers.
+    public static func configureMemory(cacheLimitBytes: Int = 1 << 29) {
+        Memory.cacheLimit = cacheLimitBytes
+    }
+
     public func prepare() async throws {
         _ = try await container()
     }

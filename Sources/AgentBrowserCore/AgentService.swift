@@ -53,6 +53,7 @@ final class AgentService {
 
     func start() async {
         do {
+            ModelRuntime.configureMemory()
             if LaunchOptions.shared.training, !settings.trainingEnabled {
                 settings.trainingEnabled = true
             }
@@ -119,9 +120,22 @@ final class AgentService {
     // MARK: - Tasks
 
     @discardableResult
-    func startTask(task: String, url: String? = nil, siteLabel: String? = nil, seed: String? = nil) -> [String: Any] {
+    func startTask(
+        task: String,
+        url: String? = nil,
+        siteLabel: String? = nil,
+        seed: String? = nil,
+        teacher: Bool = false,
+        adapter: String? = nil
+    ) -> [String: Any] {
         guard let engine, let captureService, let runtime else {
             return ["error": lastError ?? "The engine is not ready."]
+        }
+        // A pinned adapter is how a task is run twice, once per adapter, so two
+        // runs of it can be compared. An id with no manifest is a typo, not a
+        // request to fall back to the assignment.
+        if let adapter, adapter != "base", adapterStore.manifest(for: adapter) == nil {
+            return ["error": "No adapter named \(adapter)."]
         }
         currentLoop?.stop(notify: false)
         let label = siteLabel ?? "manual"
@@ -143,14 +157,23 @@ final class AgentService {
                 gridVisible: ProcessInfo.processInfo.environment["AGENT_BROWSER_GRID"] != "0"
             )
         )
-        let chosenAdapter = settings.trainingEnabled
-            ? adapterStore.choose(candidateProbability: settings.candidateAssignmentProbability)
-            : settings.adapterID
+        let chosenAdapter: String?
+        if teacher {
+            chosenAdapter = nil
+        } else if let adapter {
+            chosenAdapter = adapter == "base" ? nil : adapter
+        } else if settings.trainingEnabled {
+            chosenAdapter = adapterStore.choose(
+                candidateProbability: settings.candidateAssignmentProbability)
+        } else {
+            chosenAdapter = settings.adapterID
+        }
         var record = ConversationRecord(
             task: task,
             siteLabel: label,
             seed: seed,
             adapterID: chosenAdapter,
+            teacher: teacher,
             systemPrompt: prompt,
             grid: grid,
             viewport: viewport
@@ -164,7 +187,8 @@ final class AgentService {
             engine: engine,
             captureService: captureService,
             settings: settings,
-            entries: entries
+            entries: entries,
+            teacher: teacher
         )
         configure(loop)
         currentLoop = loop
@@ -284,9 +308,14 @@ final class AgentService {
             activity: activity
         )
         trainer.onUpdate = { [weak self] update in
-            AgentLog.write(
-                "trainer \(update.state) step=\(update.step) loss=\(update.loss.map { String(format: "%.4f", $0) } ?? "-") elapsed=\(String(format: "%.1f", update.elapsed))s \(update.message)"
-            )
+            var line = "trainer \(update.state) step=\(update.step) loss=\(update.loss.map { String(format: "%.4f", $0) } ?? "-") elapsed=\(String(format: "%.1f", update.elapsed))s"
+            if update.state == "training" {
+                line += " tokens=\(update.tokens) turn=\(update.turn) images=\(update.images)"
+                line += " active=\(update.activeMemory / 1_048_576)MB"
+                line += " cache=\(update.cacheMemory / 1_048_576)MB"
+                line += " peak=\(update.peakMemory / 1_048_576)MB"
+            }
+            AgentLog.write(line + " \(update.message)")
             Task { @MainActor in self?.onTrainerUpdate?(update) }
         }
         trainer.start()
@@ -321,6 +350,7 @@ final class AgentService {
             "siteLabel": record?.siteLabel ?? "",
             "seed": record?.seed ?? "",
             "adapter": record?.adapterID ?? settings.adapterID ?? "base",
+            "teacher": record?.teacher ?? false,
         ]
     }
 
@@ -385,9 +415,23 @@ final class AgentService {
                 task: task,
                 url: object["url"] as? String,
                 siteLabel: object["siteLabel"] as? String,
-                seed: object["seed"] as? String
+                seed: object["seed"] as? String,
+                teacher: object["teacher"] as? Bool ?? false,
+                adapter: object["adapter"] as? String
             )
             return JSON.string(result)
+        case "Agent.act":
+            guard let actions = object["actions"] as? [[String: Any]] else {
+                return JSON.string(["error": "actions is required"])
+            }
+            let note = object["note"] as? String ?? ""
+            let thinking = object["thinking"] as? String ?? ""
+            currentLoop?.submitTeacherBatch(actions: actions, note: note, thinking: thinking)
+            return "{}"
+        case "Agent.finishTask":
+            let reply = object["reply"] as? String ?? ""
+            currentLoop?.finishTeacher(reply: reply)
+            return "{}"
         case "Agent.sendMessage":
             let text = object["text"] as? String ?? ""
             guard !text.isEmpty else { return JSON.string(["error": "text is required"]) }
@@ -435,12 +479,12 @@ final class AgentService {
             if FileManager.default.fileExists(atPath: url.path) { return url }
         }
         let candidates = [
-            Bundle.main.resourceURL?.appendingPathComponent("Models/Qwen3.5-4B-MLX-4bit"),
+            Bundle.main.resourceURL?.appendingPathComponent("Models/Qwen3.5-2B-6bit"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("../Models/Qwen3.5-4B-MLX-4bit")
+                .appendingPathComponent("../Models/Qwen3.5-2B-6bit")
                 .standardizedFileURL,
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("Models/Qwen3.5-4B-MLX-4bit")
+                .appendingPathComponent("Models/Qwen3.5-2B-6bit")
                 .standardizedFileURL,
         ].compactMap { $0 }
         for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
@@ -450,7 +494,7 @@ final class AgentService {
             domain: "agent-browser",
             code: 1,
             userInfo: [NSLocalizedDescriptionKey:
-                "No model snapshot. Set AGENT_BROWSER_MODEL to the Qwen3.5-4B-MLX-4bit directory."]
+                "No model snapshot. Set AGENT_BROWSER_MODEL to the Qwen3.5-2B-6bit directory."]
         )
     }
 

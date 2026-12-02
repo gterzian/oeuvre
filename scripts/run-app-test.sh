@@ -6,7 +6,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 export AGENT_BROWSER_DATA_DIR="${AGENT_BROWSER_DATA_DIR:-$PWD/.data}"
-export AGENT_BROWSER_MODEL="${AGENT_BROWSER_MODEL:-$HOME/Projects/Models/Qwen3.5-4B-MLX-4bit}"
+export AGENT_BROWSER_MODEL="${AGENT_BROWSER_MODEL:-$HOME/Projects/Models/Qwen3.5-2B-6bit}"
 export AGENT_BROWSER_CDP_PORT="${AGENT_BROWSER_CDP_PORT:-9222}"
 
 mkdir -p "$AGENT_BROWSER_DATA_DIR"

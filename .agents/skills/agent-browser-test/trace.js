@@ -1,6 +1,7 @@
 (() => {
   if (window.__agentBrowserTraceInstalled) return;
   window.__agentBrowserTraceInstalled = true;
+  window.__agentBrowserTraceVersion = 2;
   window.__agentBrowserLog = window.__agentBrowserLog || [];
 
   const send = (entry) => {
@@ -12,10 +13,15 @@
   };
 
   const selector = (target) => {
-    if (!(target instanceof Element)) return null;
-    if (target.id) return `#${target.id}`;
-    const tag = target.localName;
-    const name = target.getAttribute("name");
+    // A trusted click in this engine can target a text node; the harness's own
+    // observer walks up to the element, so the trace must too or a real press
+    // on an id-less element is recorded as a miss.
+    let element = target;
+    while (element && element.nodeType !== 1) element = element.parentNode;
+    if (!(element instanceof Element)) return null;
+    if (element.id) return `#${element.id}`;
+    const tag = element.localName;
+    const name = element.getAttribute("name");
     return name ? `${tag}[name="${name}"]` : tag;
   };
 

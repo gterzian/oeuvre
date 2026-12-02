@@ -33,6 +33,15 @@ struct TrainerUpdate: Sendable {
     /// Seconds spent in the current training session. The first step's value
     /// is the cost of one example, which is what estimates a longer session.
     var elapsed: TimeInterval
+    /// The last step's sequence shape and MLX memory counters. They are zero
+    /// outside a training step. `tokens` is the example's window, which is
+    /// prefilled as context; `turn` is the assistant turn the loss covers.
+    var tokens: Int = 0
+    var turn: Int = 0
+    var images: Int = 0
+    var activeMemory: Int = 0
+    var cacheMemory: Int = 0
+    var peakMemory: Int = 0
 }
 
 /// Watches the trajectories directory and turns rated runs into examples. A
@@ -154,12 +163,12 @@ final class Trainer: @unchecked Sendable {
         set(state: "training", message: "Training \(examples.count) examples from \(parent ?? "base").")
         let manifest = AdapterManifest(
             id: id,
-            baseModel: "Qwen3.5-4B-MLX-4bit",
+            baseModel: runtime.modelName,
             parentAdapter: parent,
             experienceHash: hash(of: examples),
             hyperparameters: [
                 "rank": "8",
-                "scale": "10",
+                "scale": "2",
                 "learning_rate": "1e-5",
                 "batch_size": "\(settings.trainingBatchSize)",
             ],
@@ -179,7 +188,8 @@ final class Trainer: @unchecked Sendable {
                 adapterDirectory: directory,
                 parentAdapterDirectory: parent.flatMap { adapterStore.directory(for: $0) },
                 configuration: TrainingConfiguration(
-                    checkpointEvery: settings.checkpointEverySteps
+                    checkpointEvery: settings.checkpointEverySteps,
+                    tools: BrowserPrompt.tools
                 ),
                 shouldStop: { [activity] in activity.isRunning || Task.isCancelled },
                 progress: { [weak self] update in
@@ -188,7 +198,13 @@ final class Trainer: @unchecked Sendable {
                         step: update.step,
                         loss: update.loss,
                         adapter: id,
-                        message: update.checkpoint.map { "checkpoint \($0.lastPathComponent)" } ?? "training"
+                        message: update.checkpoint.map { "checkpoint \($0.lastPathComponent)" } ?? "training",
+                        tokens: update.tokens,
+                        turn: update.turn,
+                        images: update.images,
+                        activeMemory: update.activeMemory,
+                        cacheMemory: update.cacheMemory,
+                        peakMemory: update.peakMemory
                     )
                 }
             )
@@ -234,22 +250,22 @@ final class Trainer: @unchecked Sendable {
                   let score = (rating["score"] as? NSNumber)?.doubleValue
             else { continue }
             processed.append(run.path)
-            // A synthetic run is a teacher example, not an evaluation of an
-            // adapter; its rating must not move the baseline a real candidate
-            // run is compared against.
+            // A synthetic or teacher run supplies training examples; its
+            // rating must not move the baseline a real candidate run is
+            // compared against. The record carries the teacher flag, so the
+            // rating file does not have to.
+            let loaded = ConversationStore.load(from: run)
+            let record = loaded?.1
             let isSynthetic = (rating["synthetic"] as? Bool) ?? false
-            if !isSynthetic, let (_, record) = ConversationStore.load(from: run) {
+            let isTeacher = record?.teacher ?? false
+            if !isSynthetic, !isTeacher, let record {
                 adapterStore.noteRating(run: run, record: record, score: score, settings: settings)
             }
+            // A paired comparison is evidence about two adapters, not about the
+            // page's checks, so it is read whether or not the run succeeded.
+            adapterStore.noteComparison(run: run, settings: settings)
             guard score >= 50 else { continue }
-            if let verifyData = try? Data(contentsOf: run.appendingPathComponent("verify.json")),
-               let verify = try? JSONSerialization.jsonObject(with: verifyData) as? [String: Any],
-               let miss = (verify["pointerMissShare"] as? NSNumber)?.doubleValue,
-               miss > 0
-            {
-                continue
-            }
-            guard let (_, record) = ConversationStore.load(from: run) else { continue }
+            guard let record, !hasMissedClick(record) else { continue }
             examples.append(contentsOf: trainingExamples(from: record, settings: settings))
         }
         if let data = try? JSONEncoder().encode(processed) {
@@ -272,14 +288,18 @@ final class Trainer: @unchecked Sendable {
             let callText = calls.map { call in
                 "<tool_call>{\"name\": \"\(call.name)\", \"arguments\": \(call.argumentsJSON)}</tool_call>"
             }.joined(separator: "\n")
-            let target = [message.content, callText].filter { !$0.isEmpty }.joined(separator: "\n")
-            guard !target.isEmpty else { continue }
+            let signature = [message.thinking, message.content, callText]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            guard !signature.isEmpty else { continue }
             let images = prefix.messages.last(where: { $0.isCapture })?.imagePaths ?? []
             result.append(
                 TrainingExample(
                     systemPrompt: record.systemPrompt,
                     messages: window,
-                    target: target,
+                    target: message.chatMessage(),
+                    targetSignature: signature,
                     imagePaths: images,
                     step: message.step,
                     gridColumns: record.grid.columns,
@@ -290,6 +310,18 @@ final class Trainer: @unchecked Sendable {
             )
         }
         return result
+    }
+
+    private func hasMissedClick(_ record: ConversationRecord) -> Bool {
+        for step in record.steps {
+            let pressed = step.actionSummaries.contains { line in
+                let lower = line.lowercased()
+                return lower.contains("click") || lower.contains("drag")
+            }
+            let hitNothing = step.resultLines.contains { $0.hasPrefix("press none") }
+            if pressed && hitNothing { return true }
+        }
+        return false
     }
 
     private func budgetReason(_ settings: AgentSettings) -> String? {
@@ -323,7 +355,7 @@ final class Trainer: @unchecked Sendable {
     private func hash(of examples: [TrainingExample]) -> String {
         var hasher = Hasher()
         for example in examples {
-            hasher.combine(example.target)
+            hasher.combine(example.targetSignature)
             hasher.combine(example.imagePaths)
         }
         return String(hasher.finalize())
@@ -334,7 +366,13 @@ final class Trainer: @unchecked Sendable {
         step: Int? = nil,
         loss: Float? = nil,
         adapter: String? = nil,
-        message: String
+        message: String,
+        tokens: Int = 0,
+        turn: Int = 0,
+        images: Int = 0,
+        activeMemory: Int = 0,
+        cacheMemory: Int = 0,
+        peakMemory: Int = 0
     ) {
         lock.lock()
         latestState = state
@@ -348,7 +386,13 @@ final class Trainer: @unchecked Sendable {
             loss: latestLoss,
             adapter: latestAdapter,
             message: message,
-            elapsed: sessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+            elapsed: sessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0,
+            tokens: tokens,
+            turn: turn,
+            images: images,
+            activeMemory: activeMemory,
+            cacheMemory: cacheMemory,
+            peakMemory: peakMemory
         )
         lock.unlock()
         onUpdate?(update)

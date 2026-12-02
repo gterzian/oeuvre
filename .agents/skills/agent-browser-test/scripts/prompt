@@ -15,11 +15,14 @@ import {
 const parsed = parseArgs(process.argv.slice(2));
 const task = parsed.positional.join(" ").trim();
 if (!task) {
-  console.error('Usage: scripts/prompt "<task>" --timeout <seconds>');
+  console.error('Usage: scripts/prompt "<task>" --timeout <seconds> [--adapter <id>]');
   process.exit(2);
 }
 const timeoutSeconds = Number(parsed.options.get("timeout") ?? 120);
 const seed = parsed.options.get("seed");
+// Pins the adapter for this run, so the same task can be run once per adapter
+// and the two runs compared. "base" runs without one.
+const adapter = parsed.options.get("adapter");
 const runMeta = await currentRun();
 if (!runMeta?.name) {
   console.error("No launch. Run scripts/launch <name> first.");
@@ -54,6 +57,7 @@ await client.send("Agent.startTask", {
   siteLabel: runMeta.siteLabel ?? runMeta.name,
   seed: seed ?? null,
   url: runMeta.url,
+  adapter: typeof adapter === "string" ? adapter : null,
 });
 
 const deadline = Date.now() + timeoutSeconds * 1000;

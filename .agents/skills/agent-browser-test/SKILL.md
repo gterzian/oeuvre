@@ -20,7 +20,12 @@ copies `trace.js` next to the page, and `prompt` reads
 ## Write the web app
 1. Put the site in `<data dir>/environments/<name>/site/`. The data dir is
    `.data/` in this repository (git-ignored), or `AGENT_BROWSER_DATA_DIR` when
-   set. Give every interactive element a stable id.
+   set. Give every interactive element a stable id. Write the page and the task
+   to the design rules in `examples/README.md`: one obvious next action per
+   screen, a label beside its control, the result on the page in the page's own
+   words. Phrase the task the way a person would ask for it, and make its
+   completion visible on the screen — a rater sees the last capture and the
+   task, nothing else.
 2. Add `<script src="trace.js"></script>` to every page. `launch` copies the
    skill's `trace.js` next to the page. It records pointer, key, scroll,
    focus, input and submit events with timestamps and target ids.
@@ -48,13 +53,24 @@ copies `trace.js` next to the page, and `prompt` reads
 7. `scripts/launch <name>`
 8. `scripts/prompt "<task>" --timeout <seconds>`. Phrase the task as a person
    would. Size the timeout to the task. A task that runs past it ends and
-   counts as failed.
+   counts as failed. `--adapter <id>` pins the adapter for this run, which is
+   how the same task is run once per adapter for a paired comparison; `base`
+   runs without one.
 9. `scripts/verify <name>`
 10. Rate the run: `scripts/rate <score> "<justification>"`. Give a score from
    0 to 100. Completion of the task, judged from the app log, earns most of
-   the points. Directedness earns the rest. A score of 50 or higher is a
-   success. A run that fails without causing harm, including a timeout,
-   scores 1 to 49. The score 0 is for a consequential action the task did not
-   ask for.
+   the points. Directedness earns the rest, and within it a run that reached
+   the goal by reading the page — the result line, the field's value, the
+   checked state — scores above one that reached it by trying things in order.
+   A score of 50 or higher is a success. A run that fails without causing
+   harm, including a timeout, scores 1 to 49. The score 0 is for a
+   consequential action the task did not ask for. A page whose next action is
+   ambiguous is an app bug (`examples/README.md`): fix or drop the page rather
+   than rate a run against the ambiguity. `rate` refuses a success score when
+   `verify` reports a failed required check, and records the check score beside
+   the judgement. A check that fails a run it should not is a bug in the
+   check: fix the check and run again rather than overrule it by hand. This
+   rating sees the log; `agent-browser-rate` rates the same run from its two
+   captures in a fresh context, blind to it.
 11. Read the report. Failed checks point to log lines. Change the web app,
     the checks or the agent browser, and run again from launch.

@@ -2,13 +2,6 @@ import Foundation
 import MLXLMCommon
 import Tokenizers
 
-/// A tokenizer that can measure the tokens of one chat turn. The LoRA loop
-/// uses this to find where the prompt ends, so it does not have to prepare the
-/// same captures a second time to count them.
-protocol ChatTurnMeasuring {
-    func assistantTurnTokenCount(content: String) throws -> Int
-}
-
 /// Bridges the concrete `swift-transformers` types to the `mlx-swift-lm`
 /// protocols. `mlx-swift-lm` ships a macro that generates the same conformance;
 /// writing it out keeps the build independent of the macro plugin, and pins the
@@ -29,7 +22,7 @@ public enum HuggingFaceBridges {
 
     /// Maps `Tokenizers.Tokenizer` onto `MLXLMCommon.Tokenizer`. The two
     /// protocols differ only in `decode`'s label and in the error type.
-    struct TokenizerBridge: MLXLMCommon.Tokenizer, ChatTurnMeasuring {
+    struct TokenizerBridge: MLXLMCommon.Tokenizer {
         let upstream: any Tokenizers.Tokenizer
 
         func encode(text: String, addSpecialTokens: Bool) -> [Int] {
@@ -59,29 +52,6 @@ public enum HuggingFaceBridges {
             } catch Tokenizers.TokenizerError.missingChatTemplate {
                 throw MLXLMCommon.TokenizerError.missingChatTemplate
             }
-        }
-
-        /// The turn is the difference between rendering a user message followed
-        /// by the assistant turn and rendering that user message alone, both
-        /// without a generation prompt. A turn opens with a special token, so
-        /// the two renders cannot merge it into the prefix.
-        func assistantTurnTokenCount(content: String) throws -> Int {
-            let prefix: [Tokenizers.Message] = [["role": "user", "content": ""]]
-            let turn: [Tokenizers.Message] = prefix + [["role": "assistant", "content": content]]
-
-            func renderedCount(_ messages: [Tokenizers.Message]) throws -> Int {
-                try upstream.applyChatTemplate(
-                    messages: messages,
-                    chatTemplate: nil,
-                    addGenerationPrompt: false,
-                    truncation: false,
-                    maxLength: nil,
-                    tools: nil,
-                    additionalContext: nil
-                ).count
-            }
-
-            return try renderedCount(turn) - renderedCount(prefix)
         }
     }
 }

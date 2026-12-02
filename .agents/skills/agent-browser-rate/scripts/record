@@ -1,0 +1,155 @@
+#!/usr/bin/env node
+// Record a rating: the answer a fresh context gave from the task and the
+// captures, validated and written next to the run.
+//
+//   scripts/record <answer file> [--run <run>]              → frame-rating.json
+//   scripts/record <answer file> [--run <run>] --compare    → frame-comparison.json
+//
+// The rater's number cannot overturn the page's log. When `verify` reports a
+// failed required check, a score at or above 50 is refused, exactly as
+// `scripts/rate` refuses it. A comparison carries no such rule: it says which
+// of two runs is better, not whether either succeeded.
+//
+// A comparison is written as a signed delta in rating points, A minus B, so a
+// margin can be read from it. The magnitudes are a convention, fixed here and
+// not by the rater: `same` is 0, `slight` is 3, `clear` is 10.
+
+import { readFile, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { currentRun, parseArgs, readJSON } from "../../agent-browser-test/scripts/lib.mjs";
+
+const strengths = new Map([
+  ["slight", 3],
+  ["clear", 10],
+]);
+
+function parseAnswer(text) {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const candidate = fenced ? fenced[1] : text;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    return JSON.parse(candidate.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+const parsed = parseArgs(process.argv.slice(2));
+const answerPath = parsed.positional[0];
+if (!answerPath) {
+  console.error("Usage: scripts/record <answer file> [--run <run directory>] [--compare]");
+  process.exit(2);
+}
+
+let runDirectory = parsed.options.get("run");
+if (!runDirectory) {
+  const run = await currentRun();
+  if (!run?.runDir) {
+    console.error("No --run and no current run.");
+    process.exit(2);
+  }
+  runDirectory = run.runDir;
+}
+runDirectory = resolve(String(runDirectory));
+
+let answerText;
+try {
+  answerText = await readFile(answerPath, "utf8");
+} catch {
+  console.error(`No answer at ${answerPath}`);
+  process.exit(2);
+}
+const answer = parseAnswer(answerText);
+if (!answer) {
+  console.error(`${answerPath} holds no JSON object`);
+  process.exit(2);
+}
+const reason = String(answer.reason ?? "").trim();
+if (!reason) {
+  console.error("The answer has no reason; a rating without one cannot be read later.");
+  process.exit(2);
+}
+
+if (parsed.options.get("compare")) {
+  const task = await readJSON(join(runDirectory, "frame-comparison/task.json"));
+  if (!task) {
+    console.error(`No frame-comparison/task.json in ${runDirectory}; run prepare --compare first.`);
+    process.exit(2);
+  }
+  const preference = String(answer.preference ?? "").trim();
+  if (!["A", "B", "same"].includes(preference)) {
+    console.error(`The answer's preference is not A, B or same: ${JSON.stringify(answer.preference)}`);
+    process.exit(2);
+  }
+  let strength = String(answer.strength ?? "").trim();
+  if (preference === "same") {
+    strength = "slight";
+  } else if (!strengths.has(strength)) {
+    console.error(`The answer's strength is not slight or clear: ${JSON.stringify(answer.strength)}`);
+    process.exit(2);
+  }
+  const magnitude = strengths.get(strength);
+  const delta = preference === "same" ? 0 : preference === "A" ? magnitude : -magnitude;
+  const comparison = {
+    preference,
+    strength,
+    delta,
+    reason,
+    comparedAt: new Date().toISOString(),
+    task: task.task,
+    a: task.a,
+    b: task.b,
+    rater: { ...task.rater, promptVersion: task.promptVersion, dimension: task.dimension },
+  };
+  await writeFile(
+    join(runDirectory, "frame-comparison.json"),
+    JSON.stringify(comparison, null, 2) + "\n"
+  );
+  process.stdout.write(
+    `frame comparison: ${preference} (${strength}), delta ${delta >= 0 ? "+" : ""}${delta} for A\n`
+  );
+  process.exit(0);
+}
+
+const task = await readJSON(join(runDirectory, "frame-rating/task.json"));
+if (!task) {
+  console.error(`No frame-rating/task.json in ${runDirectory}; run prepare first.`);
+  process.exit(2);
+}
+
+const score = Number(answer.score);
+if (!Number.isFinite(score) || score < 0 || score > 100) {
+  console.error(`The answer's score is not 0-100: ${JSON.stringify(answer.score)}`);
+  process.exit(2);
+}
+
+const verify = await readJSON(join(runDirectory, "verify.json"));
+if (verify?.requiredFailed && score >= 50) {
+  console.error(
+    `verify reports a failed required check (check score ${((verify.score ?? 0) * 100).toFixed(1)}%); ` +
+      "a frame rating cannot call that a success. Fix the run, or fix the check and run again."
+  );
+  process.exit(2);
+}
+
+const rating = {
+  score,
+  reason,
+  ratedAt: new Date().toISOString(),
+  run: runDirectory,
+  task: task.task,
+  frames: task.frames,
+  rater: { ...task.rater, promptVersion: task.promptVersion, dimension: task.dimension },
+  checks: verify
+    ? {
+        verdict: verify.verdict,
+        score: verify.score,
+        requiredFailed: Boolean(verify.requiredFailed),
+        pointerMissShare: verify.pointerMissShare,
+      }
+    : null,
+};
+await writeFile(join(runDirectory, "frame-rating.json"), JSON.stringify(rating, null, 2) + "\n");
+process.stdout.write(`frame rating ${score}/100 for ${runDirectory}\n`);

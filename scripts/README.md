@@ -12,11 +12,20 @@
 - `smoke-test.sh` installs `examples/hello` into the data directory, stops any
   old app, and runs one inference task through `launch`, `prompt` and
   `verify`. It does not enable training.
-- `generate-synthetic-data.mjs` writes teacher trajectories for the hello form
-  from one rated run: the run's captures, the correct action sequence in place
-  of what the source run did. It writes `rating.json` marked
-  `"synthetic": true`, which the trainer uses to keep the rating out of an
-  adapter's evaluation statistics. Its result lines carry the same pointer,
-  press and focus lines the harness emits, so the teacher text matches what the
-  model will see. It emits four examples per run, so pick a `--count` whose
-  product with four is what the session should take steps on.
+- `training-fixture.mjs` writes a scratch data directory whose trajectories are
+  copies of one real assistant turn, so a change to the training step can be
+  exercised on a few examples before a teacher set. Every step then presents
+  the same window and target, which makes the loss and `peak=` comparable
+  across steps; its ratings record `"synthetic": true` and it never writes
+  into the pool a real session trains from.
+- `teacher-session.mjs` drives `teacher.mjs` over a list of names: it stages one
+  environment per name, runs the same four batches through the app, quotes each
+  step's real result line into the next step's thinking, verifies the run and
+  leaves it unrated so nothing trains until an operator rates it. The name list
+  and batch texts live in the script; `--count` and `--start-index` pick the
+  slice.
+- `teacher.mjs` records a teacher run through the app's `Agent` domain. `start`
+  creates the task, `act --file <batch.json>` submits one batch of `actions`,
+  a `note` and a grounded `thinking` trace through the same pointer, result-line
+  and capture path the model uses, and `finish` closes the run. The examples
+  are real observations, so the trainer learns the harness's own formats.

@@ -64,6 +64,10 @@ improvise, when a skill cannot run.
 - The app is AppKit-headed and its CDP endpoint is the app's, so the app must
   be running. It has to be started outside the coding agent's sandbox: MLX
   builds its Metal kernels at run time and the sandbox blocks that.
+- A change to the training step is checked on `scripts/training-fixture.mjs`
+  before a teacher set. Its examples are one real turn repeated, so a step's
+  loss, `turn=` and `peak=` read as facts about the step rather than about the
+  data.
 - A web app written for a task is verified against formal-web before it is
   used for training or rated. Read the rendered layout and drive the controls
   over CDP: cell-aligned controls are checked by comparing each control's
