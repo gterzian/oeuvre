@@ -369,12 +369,12 @@ about how it behaves on one.
   the page's trace, so a click on a label's words counts as a pointer miss in
   `verify` even though it toggled the control. Give a target text an id, or read
   the click as a hit only when the trace names an element.
-- `scripts/cells` reports elements by `getBoundingClientRect`, and this engine
-  reports the wrong `y` for `<input>` and `<button>` (it lays them out with
-  `display: inline`): on the hello page it puts the name input in row 2 and the
-  button in row 2, while the painted page and the pointer hit test put them in
-  rows 3 and 5. The tool needs to hit-test with a pointer event before its
-  answers can be trusted for those elements.
+- `getBoundingClientRect` returns a zero rect for every element in this engine,
+  so `scripts/cells` reports no targets, and `element.focus()` leaves
+  `document.activeElement` null. The engine's pointer press is the reliable
+  account: press a cell centre in a teacher batch and read the `press`/`focus`
+  result lines. The harness records those events itself rather than asking the
+  page.
 
 ## Status
 

@@ -60,6 +60,8 @@ enum BrowserPrompt {
           the pointer is, {"type":"move","cells":{"x":2,"y":-1}} for two cells
           right and one cell up, or nudge by points, {"type":"move","dx":8,"dy":-6}.
           cells is a step from the pointer, never a position.
+        - A field is the box drawn on the page, not the words that label it.
+          Press the middle of the box itself.
         - A click names the cell to press, {"type":"click","cell":"C4"}, and a
           click with no cell presses where the pointer already is. One batch can
           do both: [{"type":"move","cell":"C3"},{"type":"click"}].
@@ -88,6 +90,14 @@ enum BrowserPrompt {
           delivered to nothing, a field whose focus stayed none, an empty value
           after typing: each one means the batch did not do what you meant, and
           the next batch corrects it.
+        - A text field reports the value it holds; a checkbox reports
+          "checked true" or "checked false". Those are the page's own answers,
+          and the capture shows the same state.
+        - A button press has landed when the press line names the button.
+          Buttons take no focus and report no value, so a button line that says
+          "focus none" or "focus html" still means the press landed: do not
+          press the same button again. Read the capture for the page's own
+          answer, such as a confirmation line.
         - The tab reports "settled" once the page has finished loading and
           animating, or "still active" together with the capture after a deadline.
 
@@ -103,9 +113,15 @@ enum BrowserPrompt {
           page shows: the newest capture and the pointer and focus lines. If the
           field you meant to fill is empty, if focus is none, or if the page still
           asks for something, act again instead of reporting success.
+        - When a press leaves focus on something other than the control you
+          aimed at, the press missed it: move to where that control is drawn and
+          press again, and do not type or move on. If presses keep missing, reply
+          that you could not focus the control and what you tried, and make no
+          further call.
         - When the task is complete, reply with a short report of what you did and
-          what you found, and make no tool call. When you cannot continue, say what
-          stopped you.
+          what you found, and make no tool call. The page's own confirmation on
+          the newest capture, for example a line that greets the name you typed,
+          is completion. When you cannot continue, say what stopped you.
         """
     }
 

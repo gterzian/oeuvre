@@ -517,8 +517,13 @@ final class AgentLoop: @unchecked Sendable {
           const hash = observation.focus ? observation.focus.indexOf("#") : -1;
           if (hash > 0) {
             const element = document.getElementById(observation.focus.slice(hash + 1));
-            if (element && typeof element.value === "string" && element.value.length > 0) {
-              text += " value " + JSON.stringify(element.value.slice(0, 40));
+            if (element) {
+              const kind = element.type;
+              if (kind === "checkbox" || kind === "radio") {
+                text += " checked " + (element.checked ? "true" : "false");
+              } else if (typeof element.value === "string" && element.value.length > 0) {
+                text += " value " + JSON.stringify(element.value.slice(0, 40));
+              }
             }
           }
           return text;
