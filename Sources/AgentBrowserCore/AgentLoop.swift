@@ -203,8 +203,12 @@ final class AgentLoop: @unchecked Sendable {
                     tools: BrowserPrompt.tools,
                     thinking: retriedWithoutThinking ? false : nil
                 )
+                // Decode rate is what the snapshot's weights cost per token; the
+                // turn's total also carries the prefill, so the two are logged
+                // apart.
+                let decodeSeconds = max(0.001, reply.generationTime - (reply.timeToFirstToken ?? 0))
                 AgentLog.write(
-                    "model turn prompt=\(reply.promptTokens) cached=\(reply.cachedPromptTokens) generated=\(reply.generationTokens) reused=\(reply.reusedSession) first=\(String(format: "%.1f", reply.timeToFirstToken ?? 0))s total=\(String(format: "%.1f", reply.generationTime))s"
+                    "model turn prompt=\(reply.promptTokens) cached=\(reply.cachedPromptTokens) generated=\(reply.generationTokens) reused=\(reply.reusedSession) first=\(String(format: "%.1f", reply.timeToFirstToken ?? 0))s total=\(String(format: "%.1f", reply.generationTime))s rate=\(String(format: "%.0f", Double(reply.generationTokens) / decodeSeconds))/s"
                 )
             } catch {
                 finish(status: .stopped, reply: "The model failed: \(error.localizedDescription)")
@@ -403,9 +407,13 @@ final class AgentLoop: @unchecked Sendable {
             let note = arguments["note"] as? String ?? ""
             let actions = ActionParser.parse(arguments: arguments)
             if actions.isEmpty {
+                // A model that gets the arity wrong repeats the same call until
+                // the task stops, so the rejection names what arrived and what
+                // was expected instead of only reporting that nothing happened.
+                let diagnosis = ActionParser.rejection(arguments: arguments)
                 return ToolOutcome(
-                    resultText: "act: no valid actions. A capture follows.",
-                    resultLines: ["no valid actions"],
+                    resultText: "act: no valid actions, \(diagnosis). The batch is {\"actions\":[{\"type\":\"move\",\"cell\":\"C3\"},{\"type\":\"click\"}]}. A capture follows.",
+                    resultLines: ["no valid actions: \(diagnosis)"],
                     capture: await captureService.captureAfterActions(step: step),
                     note: note
                 )

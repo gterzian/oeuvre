@@ -87,7 +87,8 @@ final class AgentService {
             let modelRuntime = ModelRuntime(
                 configuration: .init(
                     modelDirectory: model,
-                    maxTokens: 2_048,
+                    maxTokens: LaunchOptions.shared.maxTokens ?? settings.maxTokens
+                        ?? ModelRuntime.Configuration.defaultMaxTokens,
                     temperature: 0.2,
                     thinking: true
                 )
@@ -546,6 +547,7 @@ struct LaunchOptions {
     var startupURL: String?
     var dataDirectory: String?
     var modelDirectory: String?
+    var maxTokens: Int?
 
     static let shared: LaunchOptions = {
         var options = LaunchOptions()
@@ -562,6 +564,8 @@ struct LaunchOptions {
                 options.dataDirectory = arguments.popFirst()
             case "--model":
                 options.modelDirectory = arguments.popFirst()
+            case "--max-tokens":
+                options.maxTokens = arguments.popFirst().flatMap { Int($0) }
             default:
                 break
             }

@@ -43,6 +43,12 @@ public enum ModelRuntimeError: Error, LocalizedError {
 /// weights; the harness asks this actor for one reply at a time.
 public actor ModelRuntime {
     public struct Configuration: Sendable {
+        /// What one turn may generate, thinking block included. A turn that
+        /// spends the whole budget inside the reason has no room left for the
+        /// tool call it was reasoning towards, and a turn that stops there ends
+        /// the task, so the budget covers both.
+        public static let defaultMaxTokens = 4_096
+
         public var modelDirectory: URL
         public var maxTokens: Int
         public var temperature: Float
@@ -52,7 +58,7 @@ public actor ModelRuntime {
 
         public init(
             modelDirectory: URL,
-            maxTokens: Int = 2_048,
+            maxTokens: Int = Configuration.defaultMaxTokens,
             temperature: Float = 0.2,
             thinking: Bool = true,
             imageDimension: Int = 768,

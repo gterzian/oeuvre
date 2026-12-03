@@ -51,6 +51,10 @@ enum AppPaths {
 struct AgentSettings: Codable, Sendable {
     var adapterID: String? = nil
     var modelDirectory: String? = nil
+    /// The generation ceiling of one turn, thinking block included. Optional so
+    /// a settings file written before the field existed still loads; absent
+    /// means `ModelRuntime.Configuration.defaultMaxTokens`.
+    var maxTokens: Int? = nil
     var recentCaptures: Int = 1
     var cellSizePoints: Int = 64
     var keepLowScoreCapturesDays: Int = 7

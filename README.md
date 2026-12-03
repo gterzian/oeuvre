@@ -98,6 +98,14 @@ went nowhere keeps the value empty. The agent is told to finish from what the
 page shows — the newest capture and this line — rather than from its own actions
 having been delivered.
 
+A batch that parses to no action still returns a capture, and its result names
+what arrived and the shape that was expected, because a small model that gets
+the arity wrong repeats the same call for every turn otherwise:
+
+```
+no valid actions: the call put type, cells at the top level instead of inside an actions array
+```
+
 ## Turn cost
 
 Each task keeps one chat session so the KV cache survives between turns: a turn
@@ -106,12 +114,21 @@ images. Every turn writes one line to the app log, which is the measurement to
 read before and after a change:
 
 ```
-model turn prompt=4820 cached=4410 generated=96 first=2.3s total=6.1s
+model turn prompt=2651 cached=0 generated=207 reused=false first=2.1s total=4.0s rate=114/s
 ```
 
 `cached` is the part of the prompt the cache already held; a turn with
 `cached=0` rebuilt the prompt cache. A task that outgrows the window, changes
 adapter or starts over begins a new session and pays the full prefill again.
+`rate` is the decode rate, `generated` over the turn's time less `first`, so a
+snapshot's weight bytes can be compared without the prefill in the number: on
+this task the 0.8B snapshot decodes at 76/s at 8 bits and 110-114/s at 4 bits.
+
+`maxTokens` in `settings.json`, `--max-tokens` on the launch or the settings
+window's "Max tokens / turn" field sets what one turn may generate, thinking
+block included; absent means 4096. A turn that spends the budget inside its
+reason has nothing left for the call it was reasoning towards, and the run ends
+there.
 
 Measured on run `20261129-142446-hello-786C86` (12 turns): `reused=true` on the
 turns whose window only grew, yet `cached=0` throughout, with `prompt` climbing
@@ -458,6 +475,34 @@ So a teacher example has to show the habit, not just the endpoint:
   reported, and the final report must name the page's confirmation. A run that
   fails it cannot score a success or supply examples. Paraphrased tasks are in
   the teacher set; an absent-control task is the remaining data work.
+
+- Loading a LoRA adapter on Qwen3.5 aborts the process in the first prefill.
+  MLX dies on `[matmul] Last dimension of first input with shape (1,442,2048)
+  must match second to last dimension of second input with shape (1024,8)` — a
+  1024-wide thing meets a 2048-wide activation — and the process is gone before
+  the first token. The only structural difference from the run that works is
+  the Qwen3.5 GDN four-projection fusion: the model fuses `in_proj_qkv`, z, a
+  and b into one physical quantized linear at load and keeps them as
+  storage-sharing views (`Qwen35.swift`, `FusedQuantizedLinear.swift`), and the
+  adapter replaces those views with `QLoRALinear` wrappers. Which of the two
+  holds the wrong width is not established. Starting the app with
+  `MLX_QWEN_FOUR_GDN=0` leaves the projections unfused and the adapter loads,
+  generates and is recorded in the run's `adapterID`. The fusion is the
+  library's, so the fix belongs in `mlx-swift-lm`; the env var is the harness's
+  workaround until it lands.
+- The first 0.8B session taught the call shape nothing usable. `Qwen3.5-0.8B-4bit`
+  on the 40-example hello set (3 passes, 120 steps, loss 1.6133 → 0.8646, final
+  `step_loss` 0.4439, 1.69 GB peak, about 9 s a step) started from a base that
+  already put the action object one level too high, and after the session it
+  blended the `act` and `capture` schemas: batches of `{cell, text}` entries
+  with no `type`, plus a `capture` key inside `actions`, repeated unchanged for
+  nine steps while the pointer stayed in K7. The 8-bit 0.8B sends a well-formed
+  three-action batch on the same page, which is the reason to prefer it as a
+  base for the same set. A session this size fits the loss; it does not fit the
+  grammar.
+- The loop has no step budget of its own: a model that repeats a batch forever
+  keeps running until the person or a task timeout stops it, and `verify`'s
+  `budget` check only scores the run afterwards.
 
 ## Status
 

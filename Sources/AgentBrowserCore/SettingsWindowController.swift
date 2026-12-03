@@ -1,9 +1,11 @@
 import AppKit
+import AgentBrowserModel
 
 final class SettingsWindowController: NSWindowController {
     private let adapterPopup = NSPopUpButton()
     private let modelField = NSTextField()
     private let recentField = NSTextField()
+    private let maxTokensField = NSTextField()
     private let cellField = NSTextField()
     private let trainingCheck = NSButton(checkboxWithTitle: "Enable trainer", target: nil, action: nil)
     private let stepsField = NSTextField()
@@ -54,6 +56,9 @@ final class SettingsWindowController: NSWindowController {
         row.addArrangedSubview(label("Recent captures"))
         recentField.widthAnchor.constraint(equalToConstant: 48).isActive = true
         row.addArrangedSubview(recentField)
+        row.addArrangedSubview(label("Max tokens / turn"))
+        maxTokensField.widthAnchor.constraint(equalToConstant: 70).isActive = true
+        row.addArrangedSubview(maxTokensField)
         row.addArrangedSubview(label("Cell size (points)"))
         cellField.widthAnchor.constraint(equalToConstant: 48).isActive = true
         row.addArrangedSubview(cellField)
@@ -115,6 +120,8 @@ final class SettingsWindowController: NSWindowController {
         }
         modelField.stringValue = settings.modelDirectory ?? ""
         recentField.integerValue = settings.recentCaptures
+        maxTokensField.integerValue = settings.maxTokens
+            ?? ModelRuntime.Configuration.defaultMaxTokens
         cellField.integerValue = settings.cellSizePoints
         trainingCheck.state = settings.trainingEnabled ? .on : .off
         stepsField.integerValue = settings.maxTrainingSteps
@@ -137,6 +144,7 @@ final class SettingsWindowController: NSWindowController {
             : nil
         settings.modelDirectory = modelField.stringValue.isEmpty ? nil : modelField.stringValue
         settings.recentCaptures = max(1, min(8, recentField.integerValue))
+        settings.maxTokens = max(256, min(32_768, maxTokensField.integerValue))
         settings.cellSizePoints = max(32, min(160, cellField.integerValue))
         settings.trainingEnabled = trainingCheck.state == .on
         settings.maxTrainingSteps = max(0, stepsField.integerValue)

@@ -36,6 +36,21 @@ enum AgentAction: Sendable, Equatable {
 }
 
 enum ActionParser {
+    /// Why a batch was rejected, in the terms the model used. `parse` reads the
+    /// batch out of `actions`; a call that answers with the fields of one action
+    /// at the top level, or with an `actions` array this reader cannot use, gets
+    /// nothing back, and repeating it cannot tell it what to change.
+    static func rejection(arguments: [String: Any]) -> String {
+        let stray = arguments.keys.sorted().filter { $0 != "actions" && $0 != "note" }
+        if arguments["actions"] != nil, stray.isEmpty {
+            return "the actions array held no action this reader accepts"
+        }
+        if stray.isEmpty {
+            return "the call carried no arguments"
+        }
+        return "the call put \(stray.joined(separator: ", ")) at the top level instead of inside an actions array"
+    }
+
     static func parse(arguments: [String: Any]) -> [AgentAction] {
         guard let raw = arguments["actions"] else { return [] }
         if let objects = raw as? [[String: Any]] {
