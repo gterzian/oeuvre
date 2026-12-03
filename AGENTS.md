@@ -118,6 +118,10 @@ keep only toggles that serve ongoing diagnosis (`AGENT_BROWSER_GRID`,
 - Read the AppKit embedder before adding to the binding. The embedding API is
   asynchronous and message-passing; do not add blocking waits or shared
   mutable state to the Rust side.
+- An engine limitation met while working here is fixed in `formal-web/`, with
+  an engine test, rather than worked around in the harness. A harness-side
+  workaround is temporary while the engine fix is in flight, and the README
+  records it as an engine gap, not as the intended contract.
 
 ## Swift
 

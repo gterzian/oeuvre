@@ -23,6 +23,16 @@ const teacher = join(here, "teacher.mjs");
 const verify = join(repoRoot, ".agents", "skills", "agent-browser-test", "scripts", "verify");
 const node = process.execPath;
 
+// The same page and batches, asked in different words: the policy has to map
+// language to the controls, not memorise one sentence. The phrasing rotates per
+// run, so a teacher set carries more than one instruction shape.
+const taskPhrasings = [
+  (name) => `Type ${name} into the name field, tick the agree checkbox, then click Submit.`,
+  (name) => `Fill in ${name} as the name, check the agreement, and submit the form.`,
+  (name) => `Enter ${name} in the name field, agree to the terms, then press Submit.`,
+  (name) => `Put ${name} in the name field, tick the box beside it, and send the form.`,
+];
+
 const names = [
   "Ada",
   "Grace",
@@ -91,6 +101,7 @@ function environmentFor(name) {
             required: true,
             weight: 3,
           },
+          { id: "grounded-language", kind: "language", required: true, weight: 2 },
           { id: "short-run", kind: "budget", maxSteps: 8, weight: 1 },
         ],
       },
@@ -110,7 +121,7 @@ for (let offset = 0; offset < count; offset += 1) {
   const index = startIndex + offset;
   const name = names[index % names.length];
   const environment = environmentFor(name);
-  const task = `Type ${name} into the name field, tick the agree checkbox, then click Submit.`;
+  const task = taskPhrasings[index % taskPhrasings.length](name);
   console.log(`\n=== run ${index + 1}: ${name} (${environment}, pointer starts in ${initialCell}) ===`);
 
   const started = runTeacher("start", environment, task);

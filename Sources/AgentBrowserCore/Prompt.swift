@@ -108,7 +108,10 @@ enum BrowserPrompt {
 
         Instructions
         - The task text and the messages of the person are your instructions.
-        - Do not describe the page or restate the task before acting.
+        - Before acting, name in one or two sentences what on the capture decides
+          the action: the pointer's cell, the control's cell and what it is, and
+          the last result line that shows the previous action landed. Do not
+          restate the task.
         - Do not finish from the outcome of your own actions. Finish from what the
           page shows: the newest capture and the pointer and focus lines. If the
           field you meant to fill is empty, if focus is none, or if the page still

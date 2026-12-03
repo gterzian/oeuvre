@@ -421,6 +421,16 @@ final class Trainer: @unchecked Sendable {
                   let score = (rating["score"] as? NSNumber)?.doubleValue
             else { continue }
             processed.append(run.path)
+            // A run whose required checks failed cannot be evidence, whatever
+            // the judged score says: verify has the page log and the
+            // trajectory, and a required failure (an ungrounded batch, a
+            // missing confirmation) contradicts the rating.
+            if let verifyData = try? Data(contentsOf: run.appendingPathComponent("verify.json")),
+               let verify = try? JSONSerialization.jsonObject(with: verifyData) as? [String: Any],
+               (verify["requiredFailed"] as? Bool) == true
+            {
+                continue
+            }
             // A synthetic or teacher run supplies training examples; its
             // rating must not move the baseline a real candidate run is
             // compared against. The record carries the teacher flag, so the

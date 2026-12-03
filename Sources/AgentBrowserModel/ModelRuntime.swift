@@ -132,9 +132,9 @@ public actor ModelRuntime {
     /// whose default is the device memory limit. A long session then grows to
     /// the largest step's peak and stays there, and the OS starts compressing
     /// memory. A bounded cache keeps the process footprint flat; the live
-    /// tensors of a step still allocate above it. A training step now holds one
-    /// token's activations at a time, so the cache only has to absorb the
-    /// prefill's image and attention buffers.
+    /// tensors of a step still allocate above it. A training step holds the
+    /// turn's activations once, so the cache only has to absorb the prefill's
+    /// image and attention buffers.
     public static func configureMemory(cacheLimitBytes: Int = 1 << 29) {
         Memory.cacheLimit = cacheLimitBytes
     }
@@ -273,13 +273,7 @@ public actor ModelRuntime {
         // session appends its own rendering of them.
         let fingerprints = messages
             .filter { $0.role != .assistant }
-            .map {
-                MessageFingerprint(
-                    role: $0.role.rawValue,
-                    content: $0.content,
-                    imageCount: $0.images.count
-                )
-            }
+            .map(Self.fingerprint(of:))
 
         sessionLock.lock()
         defer { sessionLock.unlock() }
@@ -327,6 +321,33 @@ public actor ModelRuntime {
             sent: fingerprints
         )
         return (session.streamDetails(to: messages), false)
+    }
+
+    /// A capture is rewritten when it leaves `recentCaptures`: the window
+    /// drops its images and prepends an "omitted" line. The session's cache
+    /// still holds the image it was sent with, because a reused session never
+    /// re-sends that message. Fingerprinting a capture by the note it carried,
+    /// not by its current images or omission prefix, keeps the prefix stable so
+    /// the next turn reuses the cache instead of re-prefilling the transcript.
+    private static func fingerprint(of message: Chat.Message) -> MessageFingerprint {
+        if let note = captureNote(of: message) {
+            return MessageFingerprint(role: message.role.rawValue, content: note, imageCount: 0)
+        }
+        return MessageFingerprint(
+            role: message.role.rawValue,
+            content: message.content,
+            imageCount: message.images.count
+        )
+    }
+
+    /// The note a capture carried before the window omitted its image, or nil
+    /// for a message that is not a capture.
+    private static func captureNote(of message: Chat.Message) -> String? {
+        if !message.images.isEmpty { return message.content }
+        guard message.content.hasPrefix("Capture of step "),
+              let omission = message.content.range(of: "omitted. ")
+        else { return nil }
+        return String(message.content[omission.upperBound...])
     }
 
     private static func toolSignature(_ tools: [ToolSpec]) -> Int {

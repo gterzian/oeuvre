@@ -296,16 +296,39 @@ extension ModelRuntime {
     ///
     /// The prefix therefore goes through in evaluation mode, where the fused
     /// attention and linear-attention kernels apply and no graph is kept, and
-    /// the cache it leaves is the context the target attends to. The target is
-    /// then fed one token at a time. A one-token query keeps each position's
-    /// scores at `[heads, 1, L]` and is also the causal shape the session
-    /// decodes with; the cache stays inside this one trace, so the several
-    /// positions of a turn share one graph and the update covers them jointly.
+    /// the cache it leaves is the context the target attends to. The turn then
+    /// goes through as one causal query against that cache: its scores are
+    /// `[heads, turn, L]`, the shape a prefill chunk already uses, and one
+    /// graph covers every position of the turn.
     ///
     /// The approximation is the prefix: gradients reach the LoRA layers through
     /// the target positions only, not through the prefix's own hidden states.
     /// That is the same attachment a session's prefill has.
+    ///
+    /// The step runs inside `withError` because mlx-swift's default handler
+    /// calls `fatalError` when no handler is installed: a Metal or allocation
+    /// failure would otherwise take the app down with no message, instead of
+    /// letting the trainer log it and stop the session over a checkpoint that
+    /// survived.
     private nonisolated static func trainingStep(
+        model: Module,
+        optimizer: Adam,
+        context: LMInput,
+        inputs: MLXArray,
+        labels: MLXArray
+    ) throws -> Float? {
+        try withError {
+            try trainingStepUnchecked(
+                model: model,
+                optimizer: optimizer,
+                context: context,
+                inputs: inputs,
+                labels: labels
+            )
+        }
+    }
+
+    private nonisolated static func trainingStepUnchecked(
         model: Module,
         optimizer: Adam,
         context: LMInput,
@@ -341,27 +364,28 @@ extension ModelRuntime {
         guard let contextState = prefill.state else {
             throw TrainError.contextPrefillLostState
         }
+        // The turn is one causal forward, not one forward per token: a
+        // token-at-a-time loss builds a decoder graph per position, which for
+        // a 181-token turn is thousands of Metal command buffers and a step
+        // bound by submission rather than by the GPU. Against the prefilled
+        // cache the batched forward computes the same per-position logits,
+        // and the loss is the mean over its positions.
         let lossAndGrad = valueAndGrad(model: model) { model, arguments in
             guard let languageModel = model as? any LanguageModel else {
                 return [MLXArray(Float(0))]
             }
-            var state: LMOutput.State? = contextState
-            var total = MLXArray(Float(0))
-            for index in 0 ..< positionCount {
-                let output = languageModel(
-                    LMInput.Text(tokens: arguments[0][0..., index ..< (index + 1)]),
-                    cache: cache,
-                    state: state
-                )
-                state = output.state
-                total = total
-                    + crossEntropy(
-                        logits: output.logits,
-                        targets: arguments[1][0..., index ..< (index + 1)],
-                        reduction: .sum
-                    )
-            }
-            return [total / MLXArray(Float(positionCount))]
+            let output = languageModel(
+                LMInput.Text(tokens: arguments[0]),
+                cache: cache,
+                state: contextState
+            )
+            return [
+                crossEntropy(
+                    logits: output.logits,
+                    targets: arguments[1],
+                    reduction: .sum
+                ) / MLXArray(Float(positionCount))
+            ]
         }
         let (values, gradients) = lossAndGrad(model, [inputs, labels])
         optimizer.update(model: model, gradients: gradients)

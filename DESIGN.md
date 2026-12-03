@@ -290,18 +290,17 @@ the `<think>` block and the XML function-call dialect the session asks for.
 Preparing the prompt a second time repeats the image work; a template-aware
 turn measurement can recover that if it becomes the bottleneck.
 
-A step prefills the prompt into a KV cache in evaluation mode and then walks
-the turn one token at a time inside a single gradient trace. Nothing in the
-window is forwarded as one long query: while gradients are traced, MLX routes
-every attention call to its unfused path, whose scores are `[heads, L, L]`,
-and a loss over the whole window materializes `[L, vocab]` logits; together
-those cost more than the machine has at the windows these examples present.
-A one-token query keeps the scores at `[heads, 1, L]`, which is also the causal
-shape a session decodes with, and the state the prefill returns carries the
-prompt's M-RoPE anchor into the turn. What remains is the recurrent state the
-linear-attention layers keep for each turn position, linear in the turn: the
-prompt is context, not graph, so the LoRA gradients reach the model through
-the turn's positions only. LoRA weights are written every
+A step prefills the prompt into a KV cache in evaluation mode and then forwards
+the assistant turn as one causal query against that cache inside a single
+gradient trace. The window is never forwarded whole: the prompt is context, not
+graph, so the forward and the backward hold the turn's positions only, and the
+state the prefill returns carries the prompt's M-RoPE anchor into the turn.
+Walking the turn one token at a time was the earlier shape; it built a decoder
+graph per position, so a 181-token turn became thousands of Metal command
+buffers and the step was bound by submission rather than by the GPU. On the
+fixture (one real turn repeated, 4 examples three times each) the batched turn
+took a 4B session from 313.6 s to 183.9 s, from a 7.6 GB to a 4.8 GB peak, and
+from one core in the Metal submit path to about 45% CPU. LoRA weights are written every
 `checkpointEverySteps` steps and once more at the last completed step. Each
 checkpoint is one file: the weights carry the
 step they hold, the running loss sum and the example count in their
@@ -330,6 +329,44 @@ same filter — a score of 50 and no batch that pressed on nothing — so a run 
 kept or dropped whole, and nothing yet feeds a run's evaluation back to the
 choice of task; that choice is the coding agent's.
 
+An example grounds language and action in both directions. The capture and the
+previous result lines are the observation; the assistant turn is a short
+thought that names the pointer cell and the target, followed by the `act` call
+whose cells say where the pointer goes; the tool result describes the action
+back in the harness's own words (`press input#name, focus input#name value
+"Grace"`, `checked true`). The teacher's thinking is written from the previous
+step's real result line, so its language attaches to an action the page
+actually performed, and a model run the self-improvement arm collects has the
+same shape.
+
+What is missing is a mechanical test that the language and the action agree.
+`verify` reads only the page's app log (entry, absent, sequence, value,
+budget), so a run whose thought names one control while its batch presses
+another still scores, still supplies examples, and still moves the candidate
+comparison if it ends on the right page. The next round adds a `language`
+check that reads the trajectory: for each `act`, the thought and note must
+name the cell the call moves to and the control the result line reports, and a
+run that fails it is not collected. That is what turns the self-improvement
+arm from successful outcomes into successful, grounded outcomes. It belongs
+with task language that is not one template — paraphrases of the same page,
+references by attribute, and an absent control whose correct answer is a
+report that it is not there.
+
+The target keeps the thought rather than only the call for the same reason. A
+VLM fine-tuned on actions alone drifts away from the language and visual
+grounding it was pretrained on — the catastrophic forgetting a small,
+task-specific update invites. Pairing each action with the observation-grounded
+thought keeps the language path in the loss, and LoRA at rank 8 on a 1e-5
+learning rate bounds how far the base can move. The `language` check is what
+keeps the pairing honest: without it the loss still covers the thought, but
+nothing requires the thought to describe the action actually taken.
+
+The prompt asks for the same short grounded observation the teacher targets
+carry — the pointer's cell, the control's cell and what it is, and what the
+last result line showed — so the instruction and the targets pull in the same
+direction. Restating the task is still forbidden, because the task is not
+evidence about the page.
+
 When a task starts, the app assigns the active adapter or, with a set
 probability, the candidate. A candidate run on a site it never trained on is
 an evaluation run. The app promotes the candidate when it has enough evaluation
@@ -346,6 +383,18 @@ The trainer's budget is a maximum number of steps, a maximum data-directory
 size and a maximum number of consecutive discards. The progress view shows the
 trainer state, step and loss, latest checkpoint, candidate and active means,
 and promotion history.
+
+The loop keeps one `ChatSession` per task and asks it to append only the
+messages a turn adds, so the session's KV cache is reused when it can reconcile
+the new window with what it already holds. Reuse compares the window against
+what the session was sent, which is why capture aging must not change the
+window's fingerprint: an aged capture loses its images and gains an `omitted.`
+line, so a capture is fingerprinted by the note it carried, not by its images.
+One cost remains: every turn appends a capture image, and Qwen35 does not
+implement `PreparedInputSplitting` (only Qwen25VL does), so a turn that adds
+media rebuilds the KV cache and re-prefills the whole window. The prefill
+returns to the new messages only when Qwen35 can split a prepared input at the
+cached prefix.
 
 ## Data directory
 

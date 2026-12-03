@@ -82,8 +82,8 @@ press input#name, focus input#name value "Ada"
 
 `press` is the element the last press landed on and `focus` the element that has
 focus after the batch; both come from a listener the harness installs in the
-page, because this engine implements neither `document.activeElement` nor
-`:focus`. A batch that pressed on nothing reads `press none`, and typing that
+page, because this engine does not expose `document.activeElement` or
+implement `focus()` (the `:focus` style itself exists). A batch that pressed on nothing reads `press none`, and typing that
 went nowhere keeps the value empty. The agent is told to finish from what the
 page shows — the newest capture and this line — rather than from its own actions
 having been delivered.
@@ -153,6 +153,15 @@ is running. One example is one step, and a session goes over its examples
 `trainingPasses` times, so forty examples over three passes is 120 optimizer
 updates from one verified set.
 
+Two sources feed a session. A teacher run bootstraps the environment and its
+rating never moves the candidate comparison. A model run that the coding agent
+rates at 50 or higher, with no batch that pressed on nothing, is collected the
+same way and does move it. Dropping the teacher set therefore removes the
+bootstrap, not the self-improvement arm: the trainer still watches model runs,
+promotes a candidate when it beats the active adapter over
+`candidateEvaluationRuns` (or by the mean of its paired preferences), and
+discards it otherwise.
+
 A step's cost is the sequence the example presents: the system prompt, the
 history and the captures. Training renders captures at the session's
 `imageDimension` (768), not at their native size, and the app bounds MLX's
@@ -164,13 +173,17 @@ count multiplies the image tokens of the prefill. Each step logs
 the assistant turn the loss covers. The window is only prefilled, so `turn`,
 not `tokens`, is what the backward pass holds.
 
-The first 40-example teacher session: windows of 2541 to 3324 tokens with turns
-of 166 to 218 positions, peak 5530 MB (`active` 2120 MB, `cache` at its 512 MB
-ceiling), 17 to 28 seconds per step, 16.5 minutes for the session — against
-16.7 GB and around 150 seconds per step for the same windows forwarded whole.
+The 4B teacher session on the fixed page: windows of 2788 to 3561 tokens with
+turns of 166 to 217 positions, 17 to 19 seconds per step, peak 5143 MB
+(`active` 2930 MB, `cache` at its 512 MB ceiling). The step forwards the turn
+as one causal query against the prefilled context; on the training fixture
+(one real turn repeated, 4 examples × 3 passes) the same step ran 12 steps in
+183.9 s with a 4.8 GB peak and about 45% CPU, against 313.6 s, 7.6 GB and one
+core in the Metal submit path when the turn was walked one token at a time.
 
-That session is also how the loss reads: the running mean fell from 1.69 to
-1.14, and per example the same turn position in each of the ten runs fell
+The first 40-example session is also how the loss reads: the running mean fell
+from 1.69 to 1.14, and per example the same turn position in each of the ten
+runs fell
 monotonically (first turn 1.69 to 1.02, fourth 1.18 to 0.87). Comparing the
 same position across runs is what separates the loss moving from the examples
 getting easier, since each run is the same page and task shape with another
@@ -204,6 +217,42 @@ scripts/teacher.mjs finish "The page shows Hello Ada! ..."
 .agents/skills/agent-browser-test/scripts/verify hello
 .agents/skills/agent-browser-test/scripts/rate 100 "Every check passed from the page log."
 ```
+
+### Compare two bases on one teacher set
+
+The 2B/4B comparison holds the data constant: one teacher set on the fixed
+hello page, generated once, copied into a second data directory with the
+absolute `imagePaths` rewritten, and rated identically. Each directory keeps
+its own `state.json`, `experience.json` and adapters, because a data directory
+names one candidate. The set is asked in rotating paraphrases and every
+environment requires the `language` check, so a run is evidence of grounded
+language, not only of the right page state.
+
+```bash
+.data/grounded-4b/    # 10 teacher runs, 40 examples, trained on the 4B
+.data/grounded-2b/    # the same runs, image paths rewritten, trained on the 2B
+.data/compare-4b/     # the earlier single-phrasing round, kept with its checkpoint
+```
+
+Both use `trainingPasses: 3` and `trainingSessionExamples: 40` (120 steps),
+`candidateAssignmentProbability: 0` so only `--adapter` chooses, and
+`candidateEvaluationRuns: 99` so the promotion gate cannot discard a candidate
+during the experiment. The checkpoints stay under
+`.data/compare-<base>/adapters/<candidate-id>/`; they are data, not session
+artifacts, and are not removed with a test run. A winner is carried into the
+default store by copying its directory into `.data/adapters/` and naming it as
+`active` in `.data/adapters/state.json`.
+
+| base | candidate | hyperparameters |
+| --- | --- | --- |
+| Qwen3.5-4B-MLX-4bit | `candidate-1796275647` (grounded round) | rank 8, scale 2, lr 1e-5, 3 passes |
+| Qwen3.5-4B-MLX-4bit | `candidate-1796273478` (earlier round, stopped) | rank 8, scale 2, lr 1e-5, 3 passes |
+
+Held-out tasks (`hello-hedy`, `hello-ruth`, and a fresh copy of
+`examples/hello/site`) are run three times per adapter with `--adapter`
+pinned, and `verify` decides the pass rate. Before any adapter, the 4B base
+passed `hello-hedy` 100% once (5 turns). The adapter runs and the 2B side are
+the remaining work.
 
 ### Run a session
 
@@ -365,6 +414,11 @@ about how it behaves on one.
   crashes resumes from its last checkpoint on the next start.
 - A GPU command-buffer timeout terminates the process inside a training step.
   The checkpoint written before it is what the next start resumes from.
+- A model turn that adds a capture image re-prefills the whole window. The
+  session keeps its KV cache, but Qwen35 has no `PreparedInputSplitting`, so
+  mlx-swift-lm rebuilds on new media; `cached=` stays 0 and time to first token
+  grows with the transcript. A Qwen35 media splitter would make turns after the
+  first append-only.
 - A click that lands on text produces pointer events with no element target in
   the page's trace, so a click on a label's words counts as a pointer miss in
   `verify` even though it toggled the control. Give a target text an id, or read
@@ -374,7 +428,15 @@ about how it behaves on one.
   `document.activeElement` null. The engine's pointer press is the reliable
   account: press a cell centre in a teacher batch and read the `press`/`focus`
   result lines. The harness records those events itself rather than asking the
-  page.
+  page. These are `formal-web` gaps, not the harness's contract: fix them in
+  `formal-web/` with an engine test, and delete the harness workaround once the
+  engine provides the API. A workaround that remains is temporary and recorded
+  here as such.
+- `verify`'s `language` check reads the trajectory: every `act`'s thought and
+  note must name the cell it moves to and the control the previous result line
+  reported, and the final report must name the page's confirmation. A run that
+  fails it cannot score a success or supply examples. Paraphrased tasks are in
+  the teacher set; an absent-control task is the remaining data work.
 
 ## Status
 

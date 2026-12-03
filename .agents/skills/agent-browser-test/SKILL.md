@@ -40,7 +40,12 @@ copies `trace.js` next to the page, and `prompt` reads
 5. Write environments/<name>/test.json, next to the site, before the run.
    Each check names the log entries it looks for and carries a weight.
    Checks that express the task's goal are required. Further checks cover
-   values, side effects to avoid and the number of steps.
+   values, side effects to avoid and the number of steps. A `language` check
+   reads the run's conversation instead: every `act`'s thought and note must
+   name the cell it moves to and the control the previous result line
+   reported, and the final report must name the page's confirmation. Make it
+   required when the run is training data: it is what makes a success evidence
+   of grounded language rather than of a lucky batch.
 6. Check the page against the grid with `scripts/cells`. It reports, for every
    grid cell centre, the element a click there reaches, and `--expect
    <cell>=<fragment>` fails when the element does not match. A control a cell
@@ -52,8 +57,9 @@ copies `trace.js` next to the page, and `prompt` reads
 ## Run and rate
 7. `scripts/launch <name>`
 8. `scripts/prompt "<task>" --timeout <seconds>`. Phrase the task as a person
-   would. Size the timeout to the task. A task that runs past it ends and
-   counts as failed. `--adapter <id>` pins the adapter for this run, which is
+   would; vary the wording across runs of the same page, so the policy maps
+   language to the controls instead of memorising one sentence. Size the
+   timeout to the task. A task that runs past it ends and counts as failed. `--adapter <id>` pins the adapter for this run, which is
    how the same task is run once per adapter for a paired comparison; `base`
    runs without one.
 9. `scripts/verify <name>`

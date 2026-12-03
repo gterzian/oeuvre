@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -95,6 +96,62 @@ function evaluate(check) {
         pass: steps <= (check.maxSteps ?? 20),
         evidence: [{ line: 0, raw: `turns ${steps}, budget ${check.maxSteps}` }],
         actual: steps,
+      };
+    }
+    case "language": {
+      // Grounding both ways: the thought that chooses a batch names the cell it
+      // moves to and the control the previous result line reported, and the
+      // final report names what the page itself says. A run whose words do not
+      // match its action cannot teach the policy language it did not use.
+      const conversation = JSON.parse(
+        readFileSync(join(runMeta.runDir, "conversation.json"), "utf8")
+      );
+      const messages = conversation.messages ?? [];
+      const failures = [];
+      let acts = 0;
+      let previousResult = "";
+      for (const message of messages) {
+        if (message.role === "tool") {
+          previousResult = message.content ?? "";
+          continue;
+        }
+        if (message.role !== "assistant") continue;
+        const act = (message.toolCalls ?? []).find((call) => call.name === "act");
+        if (!act) continue;
+        acts += 1;
+        let argumentsJSON = {};
+        try {
+          argumentsJSON = JSON.parse(act.argumentsJSON ?? "{}");
+        } catch {
+          argumentsJSON = {};
+        }
+        const language = `${message.thinking ?? ""} ${argumentsJSON.note ?? ""}`.toLowerCase();
+        for (const action of argumentsJSON.actions ?? []) {
+          if (typeof action.cell === "string" && !language.includes(action.cell.toLowerCase())) {
+            failures.push(`step ${message.step}: language does not name cell ${action.cell}`);
+          }
+        }
+        const previousControl = previousResult.match(/(?:press|focus)\s+([a-z]+#[\w-]+)/i);
+        if (previousControl && !language.includes(previousControl[1].toLowerCase())) {
+          failures.push(
+            `step ${message.step}: language does not name ${previousControl[1]} from the previous result`
+          );
+        }
+        previousResult = "";
+      }
+      if (acts === 0) failures.push("no act turns to check");
+      const finalAssistant = [...messages].reverse().find((message) => message.role === "assistant");
+      const submitted = entries.filter((entry) => matches(entry, "submitted")).pop();
+      const submittedName = submitted?.data?.name;
+      if (submittedName && finalAssistant && !(finalAssistant.toolCalls ?? []).length) {
+        const report = `${finalAssistant.content ?? ""}`.toLowerCase();
+        if (!report.includes(String(submittedName).toLowerCase())) {
+          failures.push(`the final report does not name ${submittedName} from the page`);
+        }
+      }
+      return {
+        pass: failures.length === 0,
+        evidence: failures.map((failure) => ({ line: 0, raw: failure })),
       };
     }
     default:

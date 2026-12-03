@@ -21,9 +21,11 @@
 - `teacher-session.mjs` drives `teacher.mjs` over a list of names: it stages one
   environment per name, runs the same four batches through the app, quotes each
   step's real result line into the next step's thinking, verifies the run and
-  leaves it unrated so nothing trains until an operator rates it. The name list
-  and batch texts live in the script; `--count` and `--start-index` pick the
-  slice.
+  leaves it unrated so nothing trains until an operator rates it. The task is
+  asked in rotating paraphrases, so the set carries more than one instruction
+  shape, and the environment's checks include the required `language` check.
+  The name list and batch texts live in the script; `--count` and
+  `--start-index` pick the slice.
 - `teacher.mjs` records a teacher run through the app's `Agent` domain. `start`
   creates the task, `act --file <batch.json>` submits one batch of `actions`,
   a `note` and a grounded `thinking` trace through the same pointer, result-line
