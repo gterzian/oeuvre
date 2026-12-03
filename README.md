@@ -44,6 +44,16 @@ from the app log. It writes `frame-rating.json` next to `rating.json`; given two
 runs of one task it asks which is better instead, and writes
 `frame-comparison.json` with a signed delta.
 
+The `agent-browser-critic` skill reviews a run one step at a time: the capture
+before the batch, the page's result line, and the capture after. It writes
+`step-reviews.json`, marking a missed turn `train: false` so the correction
+that follows is the example and the miss stays only as context.
+
+`scripts/run-suite.mjs` runs a suite for one adapter and writes a pass-rate
+report. It installs each task's source, launches and prompts it, verifies every
+run, and never rates a run, so a held-out suite stays out of the training pool.
+The suite files are in `scripts/suites/`.
+
 The design document is `DESIGN.md`. The data directory is `.data/` in this
 repository: git-ignored, holding environments, trajectories, adapters and the
 app log. `scripts/run-app.sh` and `scripts/run-app-test.sh` point the app at
@@ -142,6 +152,7 @@ A run directory carries the evidence its rating is made from:
 | `trajectories/<run>/captures/step-<n>-<m>.png` | the page after each batch, with the grid and pointer |
 | `trajectories/<run>/app-log.jsonl` | what the page itself recorded |
 | `trajectories/<run>/verify.json` | the checks evaluated from that log, and their score |
+| `trajectories/<run>/step-reviews.json` | the per-step critic's `landed` and `train` marks |
 | `trajectories/<run>/rating.json` | the judged 0-100, the reason, and the check score it was made beside |
 | `trajectories/<run>/frame-rating.json` | the blind 0-100 from the task and the first and last capture |
 | `trajectories/<run>/frame-comparison.json` | the preference between this run and another of the same task, as a signed delta |
@@ -151,16 +162,20 @@ Training is off unless `trainingEnabled` is true in the data directory's
 the trainer finds at least `trainingSessionExamples` new examples and no task
 is running. One example is one step, and a session goes over its examples
 `trainingPasses` times, so forty examples over three passes is 120 optimizer
-updates from one verified set.
+updates from one verified set. `trainingLearningRate` sets the Adam step size;
+when it is absent the session uses `1e-5`, and the manifest records the value
+the session actually used. The per-step log line carries both the running mean
+`loss=` and that step's `step_loss=`.
 
 Two sources feed a session. A teacher run bootstraps the environment and its
 rating never moves the candidate comparison. A model run that the coding agent
-rates at 50 or higher, with no batch that pressed on nothing, is collected the
-same way and does move it. Dropping the teacher set therefore removes the
-bootstrap, not the self-improvement arm: the trainer still watches model runs,
-promotes a candidate when it beats the active adapter over
-`candidateEvaluationRuns` (or by the mean of its paired preferences), and
-discards it otherwise.
+rates at 50 or higher is collected the same way and does move it. Within a
+run, `step-reviews.json` selects the assistant turns that are targets; a miss
+the critic marks `train: false` is context for the correction that follows.
+Dropping the teacher set therefore removes the bootstrap, not the
+self-improvement arm: the trainer still watches model runs, promotes a
+candidate when it beats the active adapter over `candidateEvaluationRuns` (or
+by the mean of its paired preferences), and discards it otherwise.
 
 A step's cost is the sequence the example presents: the system prompt, the
 history and the captures. Training renders captures at the session's
@@ -196,10 +211,10 @@ creates the task and opens the page; `act --file <batch.json>` submits one
 batch of `actions`, a `note` and a `thinking` trace; `finish` closes the run.
 The batch runs through the same `ActionPlayer`/`CaptureService` path as the
 model's `act` tool, so every example is a real pointer position, a real result
-line and a real capture. Nothing is fabricated from an earlier run. The page is
-written to the design rules in `examples/README.md`, and the task is phrased the
-way a person would ask it, so what the run teaches is reading a screen whose
-next step is obvious rather than guessing at a layout.
+line and a real capture. Nothing is fabricated from an earlier run. The page may
+be well designed or deliberately awkward; the task is phrased the way a person
+would ask it, and the run is useful when it reads the screen, observes the
+result and adjusts.
 
 The `thinking` text is the grounded reasoning the target learns: it reads the
 capture and the previous result line, names the pointer's cell and the target's
@@ -399,10 +414,16 @@ So a teacher example has to show the habit, not just the endpoint:
   no candidate has been evaluated that way yet, so the first three pairs are its
   first test. A pair also costs two runs of one task plus their ratings, so
   `candidateEvaluationRuns` pairs is twice that many runs.
-- The pages are written to *Don't Make Me Think* (`examples/README.md`), so
-the agent is trained and scored on unambiguous screens. It has seen no example
-of a crowded or misleading layout, and a policy trained here says nothing
-about how it behaves on one.
+- The training set still comes from the fixed hello page. The agent has seen
+  no crowded or misleading layout, and a policy trained here says nothing about
+  how it behaves on one until recovery pages enter the set.
+- Teacher tasks name the control and the value. Goal-only tasks (`Log in
+  Grace`, `Find the cheapest plan`) are the next curriculum; they need outcome
+  checks that accept several paths and a step critic that judges local
+  progress against the goal.
+- A recovery run must be paired with a correct run. Filtering the miss out of
+  the targets leaves the correction's window starting after the miss, so the
+  initial state has no example unless another run supplies it.
 - A session is one pass over the examples, one at a time: 40 examples is 40
   sequential steps, and no batching.
 - The chat template always appends a generation prompt, so an example that ends

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Library search</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 18px -apple-system, sans-serif; }
+    h1 { margin: 0; height: 60px; line-height: 60px; padding: 0 64px; font-size: 30px; }
+    .field { position: relative; width: 448px; height: 60px; border: 3px solid #6b7280;
+             background: #eef2f7; }
+    .field .hint { position: absolute; left: 64px; top: 18px; color: #6b7280; }
+    .field input { position: absolute; inset: 0; width: 100%; height: 100%;
+                   padding: 0 64px; font-size: 18px; border: none; background: transparent; }
+    button { display: block; width: 224px; height: 60px; font-size: 18px;
+             border: 1px solid #374151; background: #e5e7eb; }
+    #results { min-height: 120px; padding: 20px 64px; font-size: 20px; color: #111827; }
+  </style>
+</head>
+<body>
+  <h1>Library search</h1>
+  <div class="field">
+    <span class="hint">Search books</span>
+    <input id="query" type="text" autocomplete="off">
+  </div>
+  <button id="search" type="button">Search</button>
+  <div id="results"></div>
+  <script src="trace.js"></script>
+  <script>
+    const queryInput = document.getElementById("query");
+    const results = document.getElementById("results");
+    const hint = queryInput.parentElement.querySelector(".hint");
+    queryInput.addEventListener("focusin", () => { hint.textContent = ""; });
+    document.getElementById("search").addEventListener("click", () => {
+      const query = queryInput.value.trim();
+      const count = query === "Dune" ? 1 : 0;
+      trace("searched", { query, count });
+      results.innerHTML = count
+        ? "1 result: <strong>Dune</strong>"
+        : `No results for ${query || "an empty search"}.`;
+    });
+  </script>
+</body>
+</html>

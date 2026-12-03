@@ -4,31 +4,27 @@
 field, one checkbox and a submit button. Its app log records a `submitted`
 entry with the typed name and the checkbox state.
 
-## Design rules
+## Test pages
 
-A page is written to Krug's *Don't Make Me Think*, because the rating is
-calibrated against the page, not only against the task:
+A page may be well designed or deliberately awkward. The agent is measured on
+whether it can act, read the result and adjust; a wrong press that the next
+step corrects is training data, not a page bug. The harness needs only:
 
-- one obvious next action per screen, named as the action it performs;
-- the words that name a text field sit inside the field's own box, not in a
-  row above it: a model presses the text it can read, and text outside the box
-  reaches nothing;
-- a label beside every other control, and one control does one thing;
-- no two controls that would both satisfy the task;
-- state is visible — a ticked box, a focused field, a disabled button and an
-  error look different from their counterparts;
-- every press is answered in the page's own words: a result line, an error
-  that says what to do next, never a dead end;
-- the task's completion is visible on the screen, not only in the log: a rating
-  made from the last capture alone has to be able to see it;
-- targets align with the grid, so a cell centre reaches the control. `scripts/cells`
-  reports the element each cell centre reaches and `--expect <cell>=<fragment>`
-  fails on a mismatch, but this engine returns a zero `getBoundingClientRect`
-  for every element, so the tool reports nothing; confirm cell centres by
-  pressing them in a teacher batch (README, known limits).
+- stable ids on the controls and on the completion state, so the app log and
+  the checks can name them;
+- `trace.js` on every page, so `launch` records the pointer and page events;
+- a result line or app-log entry the agent's step can be judged against;
+- a completion the checks can find, either on the page or in the log;
+- targets that align with the grid, so a cell centre reaches the control. The
+  grid is the harness's pointer model, not a page-design rule. `scripts/cells`
+  reports the element each cell centre reaches and `--expect
+  <cell>=<fragment>` fails on a mismatch, but this engine returns a zero
+  `getBoundingClientRect` for every element, so the tool reports nothing;
+  confirm cell centres by pressing them in a teacher batch (README, known
+  limits).
 
-A page that fails a rule is fixed before it is used: its runs are neither
-rated nor trained on. `hello/` is the reference.
+A page with no stable ids or no completion cannot be checked; fix those facts
+before using it. `hello/` is the simple reference.
 
 Install it into the data directory (`.data/` in the repository by default):
 

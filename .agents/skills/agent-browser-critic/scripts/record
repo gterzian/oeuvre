@@ -1,0 +1,121 @@
+#!/usr/bin/env node
+// Record one step critic answer into step-reviews.json.
+//
+// Usage:
+//   scripts/record <answer file> --run <run directory> --step <n>
+//
+// The answer is one JSON object with landed, progress, train, correction and
+// reason. The merge keeps the mechanical entries `verify` wrote for the steps
+// the critic did not review.
+
+import { readFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { currentRun, parseArgs, readJSON, writeJSON } from "../../agent-browser-test/scripts/lib.mjs";
+
+const progressValues = new Set(["advance", "retry", "regress"]);
+
+function parseAnswer(text) {
+  const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+  const candidate = fenced ? fenced[1] : text;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start < 0 || end <= start) return null;
+  try {
+    return JSON.parse(candidate.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+}
+
+const parsed = parseArgs(process.argv.slice(2));
+const answerPath = parsed.positional[0];
+const step = Number(parsed.options.get("step"));
+if (!answerPath || !Number.isInteger(step)) {
+  console.error("Usage: scripts/record <answer file> --run <run directory> --step <n>");
+  process.exit(2);
+}
+
+let runDirectory = parsed.options.get("run");
+if (!runDirectory) {
+  const run = await currentRun();
+  if (!run?.runDir) {
+    console.error("No --run and no current run.");
+    process.exit(2);
+  }
+  runDirectory = run.runDir;
+}
+runDirectory = resolve(String(runDirectory));
+
+let answerText;
+try {
+  answerText = await readFile(answerPath, "utf8");
+} catch {
+  console.error(`No answer at ${answerPath}`);
+  process.exit(2);
+}
+const answer = parseAnswer(answerText);
+if (!answer) {
+  console.error(`${answerPath} holds no JSON object`);
+  process.exit(2);
+}
+
+if (typeof answer.landed !== "boolean") {
+  console.error("The answer's landed must be true or false.");
+  process.exit(2);
+}
+if (!progressValues.has(answer.progress)) {
+  console.error("The answer's progress must be advance, retry or regress.");
+  process.exit(2);
+}
+if (typeof answer.train !== "boolean") {
+  console.error("The answer's train must be true or false.");
+  process.exit(2);
+}
+const reason = String(answer.reason ?? "").trim();
+if (!reason) {
+  console.error("The answer needs a reason tied to the result line.");
+  process.exit(2);
+}
+const correction = answer.correction ?? null;
+if (correction !== null) {
+  if (typeof correction !== "object" || !Array.isArray(correction.actions)) {
+    console.error("A correction needs an actions array, or null.");
+    process.exit(2);
+  }
+}
+
+const url = join(runDirectory, "step-reviews.json");
+const existing = await readJSON(url, {
+  reviewedAt: new Date().toISOString(),
+  task: "",
+  adapter: "base",
+  steps: [],
+});
+const steps = new Map((existing.steps ?? []).map((entry) => [entry.step, entry]));
+const previous = steps.get(step) ?? { step };
+steps.set(step, {
+  ...previous,
+  step,
+  landed: answer.landed,
+  progress: answer.progress,
+  train: answer.train,
+  correction,
+  reason,
+  critic: {
+    provider: process.env.PI_PROVIDER ?? null,
+    model: process.env.PI_MODEL ?? null,
+    reviewedAt: new Date().toISOString(),
+  },
+});
+const ordered = [...steps.values()].sort((a, b) => a.step - b.step);
+const landed = ordered.filter((entry) => entry.landed).length;
+const training = ordered.filter((entry) => entry.train).length;
+await writeJSON(url, {
+  ...existing,
+  reviewedAt: new Date().toISOString(),
+  steps: ordered,
+  summary: { reviewed: ordered.length, landed, training },
+});
+process.stdout.write(
+  `step ${step}: landed=${answer.landed} progress=${answer.progress} train=${answer.train}\n`
+);

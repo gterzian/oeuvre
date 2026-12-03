@@ -1,0 +1,45 @@
+{
+  "name": "agent-v1",
+  "runs": 1,
+  "timeout": 150,
+  "tasks": [
+    {
+      "environment": "login-alice",
+      "source": "examples/login",
+      "task": "Log in as Alice with password wonderland.",
+      "test": {
+        "threshold": 0.8,
+        "checks": [
+          {
+            "id": "signed-in-as-alice",
+            "kind": "entry",
+            "name": "signed_in",
+            "data": { "user": "Alice", "ok": true },
+            "required": true,
+            "weight": 3
+          },
+          { "id": "short-run", "kind": "budget", "maxSteps": 8, "weight": 1 }
+        ]
+      }
+    },
+    {
+      "environment": "search-dune",
+      "source": "examples/search",
+      "task": "Search for Dune.",
+      "test": {
+        "threshold": 0.8,
+        "checks": [
+          {
+            "id": "searched-for-dune",
+            "kind": "entry",
+            "name": "searched",
+            "data": { "query": "Dune", "count": 1 },
+            "required": true,
+            "weight": 3
+          },
+          { "id": "short-run", "kind": "budget", "maxSteps": 6, "weight": 1 }
+        ]
+      }
+    }
+  ]
+}

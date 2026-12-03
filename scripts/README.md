@@ -26,8 +26,33 @@
   shape, and the environment's checks include the required `language` check.
   The name list and batch texts live in the script; `--count` and
   `--start-index` pick the slice.
+- `teacher-recovery.mjs` stages one run that presses a cell outside the name
+  field, quotes the page's miss line, then moves to the control and completes
+  the form. It verifies and rates the run. The miss stays in the trajectory as
+  context; `verify` writes the step review and the critic marks it
+  `train: false`, so the correction is the example.
+- `run-suite.mjs` installs the suite's task sources under the app's data
+  directory, launches and prompts each task for one adapter, verifies every
+  run and writes a pass-rate report. It never rates a run, so a held-out suite
+  does not enter the training pool. The suite files live in `scripts/suites/`;
+  `heldout-v1.json` is the two-name held-out set.
 - `teacher.mjs` records a teacher run through the app's `Agent` domain. `start`
   creates the task, `act --file <batch.json>` submits one batch of `actions`,
   a `note` and a grounded `thinking` trace through the same pointer, result-line
   and capture path the model uses, and `finish` closes the run. The examples
   are real observations, so the trainer learns the harness's own formats.
+
+## Suites
+
+A suite is a list of environments and tasks run for one adapter. The app must
+already be running on the same data directory:
+
+```bash
+AGENT_BROWSER_DATA_DIR=$PWD/.data/heldout-v1 \
+  node scripts/run-suite.mjs scripts/suites/heldout-v1.json --adapter base
+```
+
+The runner installs each task's `source`, writes its `test.json`, runs
+`launch`, `prompt` and `verify` for every attempt, and writes a
+`suite-<name>-<adapter>-<timestamp>.json` report under the data directory. A
+suite run is never rated, so a held-out suite does not enter the training pool.

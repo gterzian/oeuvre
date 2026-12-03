@@ -308,7 +308,9 @@ final class AgentService {
             activity: activity
         )
         trainer.onUpdate = { [weak self] update in
-            var line = "trainer \(update.state) step=\(update.step) loss=\(update.loss.map { String(format: "%.4f", $0) } ?? "-") elapsed=\(String(format: "%.1f", update.elapsed))s"
+            let mean = update.loss.map { String(format: "%.4f", $0) } ?? "-"
+            let stepLoss = update.stepLoss.map { String(format: "%.4f", $0) } ?? "-"
+            var line = "trainer \(update.state) step=\(update.step) loss=\(mean) step_loss=\(stepLoss) elapsed=\(String(format: "%.1f", update.elapsed))s"
             if update.state == "training" {
                 line += " tokens=\(update.tokens) turn=\(update.turn) images=\(update.images)"
                 line += " active=\(update.activeMemory / 1_048_576)MB"

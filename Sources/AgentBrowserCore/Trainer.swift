@@ -27,7 +27,10 @@ final class TaskActivity: @unchecked Sendable {
 struct TrainerUpdate: Sendable {
     var state: String
     var step: Int
+    /// The running mean over the session's steps.
     var loss: Float?
+    /// This step's own loss, when the update comes from a training step.
+    var stepLoss: Float?
     var adapter: String?
     var message: String
     /// Seconds spent in the current training session. The first step's value
@@ -57,6 +60,7 @@ final class Trainer: @unchecked Sendable {
     private let lock = NSLock()
     private var latestStep = 0
     private var latestLoss: Float?
+    private var latestStepLoss: Float?
     private var latestAdapter: String?
     private var latestState = "waiting"
     private var latestMessage = ""
@@ -121,6 +125,7 @@ final class Trainer: @unchecked Sendable {
             state: latestState,
             step: latestStep,
             loss: latestLoss,
+            stepLoss: latestStepLoss,
             adapter: latestAdapter,
             message: latestMessage,
             elapsed: sessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0
@@ -199,6 +204,7 @@ final class Trainer: @unchecked Sendable {
         let parent = adapterStore.activeID
         let directory = AppPaths.adapters.appendingPathComponent(id, isDirectory: true)
         let passes = max(1, settings.trainingPasses)
+        let learningRate = settings.trainingLearningRate ?? 1e-5
         let manifest = AdapterManifest(
             id: id,
             baseModel: runtime.modelName,
@@ -207,7 +213,7 @@ final class Trainer: @unchecked Sendable {
             hyperparameters: [
                 "rank": "8",
                 "scale": "2",
-                "learning_rate": "1e-5",
+                "learning_rate": "\(learningRate)",
                 "batch_size": "\(settings.trainingBatchSize)",
                 "passes": "\(passes)",
             ],
@@ -259,6 +265,7 @@ final class Trainer: @unchecked Sendable {
                 parentAdapterDirectory: session.manifest.parentAdapter.flatMap { adapterStore.directory(for: $0) },
                 configuration: TrainingConfiguration(
                     checkpointEvery: session.checkpointEvery,
+                    learningRate: Float(settings.trainingLearningRate ?? 1e-5),
                     tools: BrowserPrompt.tools
                 ),
                 shouldStop: { [activity] in activity.isRunning || Task.isCancelled },
@@ -267,6 +274,7 @@ final class Trainer: @unchecked Sendable {
                         state: "training",
                         step: update.step,
                         loss: update.loss,
+                        stepLoss: update.stepLoss,
                         adapter: id,
                         message: update.checkpoint.map { "checkpoint \($0.lastPathComponent)" } ?? "training",
                         tokens: update.tokens,
@@ -297,6 +305,17 @@ final class Trainer: @unchecked Sendable {
             removeSession(in: directory)
             set(state: "candidate", adapter: id, message: "Candidate adapter ready for evaluation.")
         } catch {
+            // Cancellation is the person stopping the trainer, not a fault in
+            // the weights: keep the manifest and its session record so the next
+            // start resumes from the last checkpoint.
+            if Task.isCancelled || error is CancellationError {
+                set(
+                    state: "stopped",
+                    adapter: id,
+                    message: "Stopped at a step boundary; resumes next start."
+                )
+                return
+            }
             // A throw is something the same weights will hit again, unlike a
             // crash, so the session is closed rather than left to be resumed.
             var failed = session.manifest
@@ -351,10 +370,14 @@ final class Trainer: @unchecked Sendable {
         sessionSettings.recentCaptures = record.recentCaptures
         var examples: [TrainingExample] = []
         for path in record.runs {
-            guard let loaded = ConversationStore.load(from: URL(fileURLWithPath: path)) else {
+            let run = URL(fileURLWithPath: path)
+            guard let loaded = ConversationStore.load(from: run) else {
                 return []
             }
-            examples.append(contentsOf: trainingExamples(from: loaded.1, settings: sessionSettings))
+            examples.append(contentsOf: trainingExamples(
+                from: loaded.1,
+                settings: sessionSettings,
+                stepReviews: stepReviews(in: run)))
         }
         guard examples.count == record.exampleCount else { return [] }
         return examples
@@ -443,8 +466,9 @@ final class Trainer: @unchecked Sendable {
                 adapterStore.noteRating(run: run, record: record, score: score, settings: settings)
             }
             guard score >= 50 else { continue }
-            guard let record, !hasMissedClick(record) else { continue }
-            let examples = trainingExamples(from: record, settings: settings)
+            guard let record else { continue }
+            let reviews = stepReviews(in: run)
+            let examples = trainingExamples(from: record, settings: settings, stepReviews: reviews)
             guard !examples.isEmpty else { continue }
             collected.examples.append(contentsOf: examples)
             collected.runs.append(run)
@@ -455,10 +479,15 @@ final class Trainer: @unchecked Sendable {
         return collected
     }
 
-    private func trainingExamples(from record: ConversationRecord, settings: AgentSettings) -> [TrainingExample] {
+    private func trainingExamples(
+        from record: ConversationRecord,
+        settings: AgentSettings,
+        stepReviews: [Int: Bool]? = nil
+    ) -> [TrainingExample] {
         var result: [TrainingExample] = []
         for (index, message) in record.messages.enumerated() where message.role == "assistant" {
             guard let calls = message.toolCalls, !calls.isEmpty else { continue }
+            if let stepReviews, stepReviews[message.step] == false { continue }
             var prefix = record
             prefix.messages = Array(record.messages[..<index])
             let window = ConversationWindow.build(
@@ -493,16 +522,24 @@ final class Trainer: @unchecked Sendable {
         return result
     }
 
-    private func hasMissedClick(_ record: ConversationRecord) -> Bool {
-        for step in record.steps {
-            let pressed = step.actionSummaries.contains { line in
-                let lower = line.lowercased()
-                return lower.contains("click") || lower.contains("drag")
-            }
-            let hitNothing = step.resultLines.contains { $0.hasPrefix("press none") }
-            if pressed && hitNothing { return true }
+    /// A step review marks each assistant batch as worth learning or not. A
+    /// batch that pressed on nothing is context for the correction that
+    /// follows, not a target: the next turn's window still carries its result
+    /// line, while the failed action itself supplies no example.
+    private func stepReviews(in run: URL) -> [Int: Bool]? {
+        let url = run.appendingPathComponent("step-reviews.json")
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let steps = object["steps"] as? [[String: Any]]
+        else { return nil }
+        var reviews: [Int: Bool] = [:]
+        for step in steps {
+            guard let index = (step["step"] as? NSNumber)?.intValue,
+                  let train = step["train"] as? Bool
+            else { continue }
+            reviews[index] = train
         }
-        return false
+        return reviews.isEmpty ? nil : reviews
     }
 
     private func budgetReason(_ settings: AgentSettings) -> String? {
@@ -546,6 +583,7 @@ final class Trainer: @unchecked Sendable {
         state: String,
         step: Int? = nil,
         loss: Float? = nil,
+        stepLoss: Float? = nil,
         adapter: String? = nil,
         message: String,
         tokens: Int = 0,
@@ -559,12 +597,14 @@ final class Trainer: @unchecked Sendable {
         latestState = state
         if let step { latestStep = step }
         if let loss { latestLoss = loss }
+        if let stepLoss { latestStepLoss = stepLoss }
         if let adapter { latestAdapter = adapter }
         latestMessage = message
         let update = TrainerUpdate(
             state: state,
             step: latestStep,
             loss: latestLoss,
+            stepLoss: latestStepLoss,
             adapter: latestAdapter,
             message: message,
             elapsed: sessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0,

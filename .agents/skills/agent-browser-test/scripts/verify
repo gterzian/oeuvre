@@ -23,6 +23,12 @@ if (!runMeta?.runDir) {
   process.exit(2);
 }
 const record = JSON.parse(await readFile(join(runMeta.runDir, "record.json"), "utf8"));
+let conversation = null;
+try {
+  conversation = JSON.parse(await readFile(join(runMeta.runDir, "conversation.json"), "utf8"));
+} catch {
+  conversation = null;
+}
 const testPath = join(environmentDir(name), "test.json");
 let test;
 try {
@@ -103,10 +109,7 @@ function evaluate(check) {
       // moves to and the control the previous result line reported, and the
       // final report names what the page itself says. A run whose words do not
       // match its action cannot teach the policy language it did not use.
-      const conversation = JSON.parse(
-        readFileSync(join(runMeta.runDir, "conversation.json"), "utf8")
-      );
-      const messages = conversation.messages ?? [];
+      const messages = conversation?.messages ?? [];
       const failures = [];
       let acts = 0;
       let previousResult = "";
@@ -159,6 +162,67 @@ function evaluate(check) {
   }
 }
 
+function reviewSteps(record, conversation) {
+  const messages = conversation?.messages ?? [];
+  const resultsByStep = new Map();
+  for (const message of messages) {
+    if (message.role === "tool") resultsByStep.set(message.step, message.content ?? "");
+  }
+  const steps = [];
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    const act = (message.toolCalls ?? []).find((call) => call.name === "act");
+    if (!act) continue;
+    let argumentsJSON = {};
+    try {
+      argumentsJSON = JSON.parse(act.argumentsJSON ?? "{}");
+    } catch {
+      argumentsJSON = {};
+    }
+    const result = resultsByStep.get(message.step) ?? "";
+    const actions = argumentsJSON.actions ?? [];
+    const judged = [];
+    for (const action of actions) {
+      if (action.type === "type" || action.type === "key") {
+        const failed = /keys went nowhere|focus none/i.test(result);
+        judged.push({
+          landed: !failed,
+          reason: failed ? "the keys went nowhere" : "the field took the keys",
+        });
+      } else if (action.type === "click" || action.type === "drag") {
+        const press = result.match(/press ([^\n,]+)/i)?.[1]?.trim() ?? "";
+        const failed =
+          /press none/i.test(result) || press === "" || /^(body|html)$/i.test(press);
+        judged.push({
+          landed: !failed,
+          reason: failed
+            ? `press ${press || "none"} did not reach a control`
+            : `press ${press}`,
+        });
+      }
+    }
+    const landed = judged.length === 0 ? true : judged.every((item) => item.landed);
+    steps.push({
+      step: message.step,
+      actions: actions.map((action) => action.type + (action.cell ? ` ${action.cell}` : "")),
+      landed,
+      train: landed,
+      reason: judged.length
+        ? judged.map((item) => item.reason).join("; ")
+        : "no press or typing to judge",
+      result: result.split("\n").filter(Boolean),
+    });
+  }
+  const landed = steps.filter((step) => step.landed).length;
+  return {
+    reviewedAt: new Date().toISOString(),
+    task: record.task ?? "",
+    adapter: record.adapterID ?? "base",
+    steps,
+    summary: { reviewed: steps.length, landed, retry: steps.length - landed },
+  };
+}
+
 const checks = test.checks ?? [];
 let weighted = 0;
 let totalWeight = 0;
@@ -196,6 +260,7 @@ const report = {
   record,
 };
 await writeJSON(join(runMeta.runDir, "verify.json"), report);
+await writeJSON(join(runMeta.runDir, "step-reviews.json"), reviewSteps(record, conversation));
 
 const out = [];
 out.push(`verify ${name}: ${verdict.toUpperCase()} score ${(score * 100).toFixed(1)}% (threshold ${(threshold * 100).toFixed(0)}%)`);

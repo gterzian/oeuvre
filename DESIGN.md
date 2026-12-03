@@ -210,22 +210,22 @@ writes web apps and tasks, launches and prompts, verifies and rates. Training
 is a property of the app; the ordinary testing work is the experience the app
 trains on.
 
-The apps and tasks are written to Krug's *Don't Make Me Think*: one obvious
-next action per screen, a label beside its control, no two controls that would
-both satisfy the task, visible state, immediate feedback in the page's own
-words, and errors that say what to do next. That standard is what lets an
-absolute score mean anything here. The reward is a coding agent reading pixels
-and an app log; a page that leaves the next action ambiguous makes the score
-measure the page rather than the agent. It is also the human preference the
-rating stands in for: a person satisfices, taking the first plausible action,
-so a page that follows the standard is one where the first plausible action is
-the correct one, and the agent's score then measures its reading of the screen
-and its control of the pointer. A page that breaks the standard is an app bug:
-it is fixed or dropped, and its runs are neither rated nor trained on. The
-rules are in `examples/README.md`. Only the grid alignment is checked
-mechanically so far; a compliance pair — the same task on a page that follows
-the standard and on one that does not, where the rating has to prefer the
-first — is the calibration still missing.
+The task setter may use any page, including a crowded or misleading one. The
+agent is measured on whether it can act, read the page's own result and adjust;
+a wrong press that the next step corrects is training data, not a page bug. The
+page contract is mechanical: stable ids, `trace.js`, a result line or app-log
+entry for each step, and a completion the checks can find. The rules are in
+`examples/README.md`.
+
+Three readings make the loop. The task setter chooses the page and the task and
+writes the completion check. The per-step critic reads the capture before a
+batch, the page's result line and the capture after it; it marks whether the
+step landed, whether it advanced or needs a retry, and whether the assistant
+turn should be a training target. The final rater reads the run's frames and
+judges the outcome, blind to the log. A miss marked `train: false` stays in the
+trajectory as context for the correction that follows; the correction is the
+example. A run that misses, reads the result and recovers therefore teaches the
+recovery instead of the miss.
 
 A run now carries two readings. `rating.json` is written in context, with the
 app log and the trajectory in front of it, and it is what the trainer reads.
@@ -325,9 +325,10 @@ format — and its rating never moves the adapter comparison. A run the loop
 performed itself is the self-improvement arm: the coding agent rates it from
 the app log, and a run that reaches a success becomes an example at a later
 session, because a model run carries no `teacher` flag. Both arms pass the
-same filter — a score of 50 and no batch that pressed on nothing — so a run is
-kept or dropped whole, and nothing yet feeds a run's evaluation back to the
-choice of task; that choice is the coding agent's.
+same success gate: a score of 50, a passing required goal check, and no
+required language failure. Within a run, `step-reviews.json` decides which
+assistant turns are targets; a miss the critic marks `train: false` supplies
+context for the correction, not a training target.
 
 An example grounds language and action in both directions. The capture and the
 previous result lines are the observation; the assistant turn is a short
@@ -339,18 +340,15 @@ step's real result line, so its language attaches to an action the page
 actually performed, and a model run the self-improvement arm collects has the
 same shape.
 
-What is missing is a mechanical test that the language and the action agree.
-`verify` reads only the page's app log (entry, absent, sequence, value,
-budget), so a run whose thought names one control while its batch presses
-another still scores, still supplies examples, and still moves the candidate
-comparison if it ends on the right page. The next round adds a `language`
-check that reads the trajectory: for each `act`, the thought and note must
-name the cell the call moves to and the control the result line reports, and a
-run that fails it is not collected. That is what turns the self-improvement
-arm from successful outcomes into successful, grounded outcomes. It belongs
-with task language that is not one template — paraphrases of the same page,
-references by attribute, and an absent control whose correct answer is a
-report that it is not there.
+`verify` writes a mechanical step review beside the checks: a click is
+unlanded when the result says `press none` or presses `body`/`html`, and a
+type is unlanded when the keys went nowhere. The `agent-browser-critic` skill
+reads the before and after captures and the real result line, corrects the
+mechanical reading when a press reached the wrong control, and writes the
+`train` flags the trainer uses. The `language` check stays: for each `act`, the
+thought and note must name the cell the call moves to and the control the
+result line reports. That is what turns the self-improvement arm from
+successful outcomes into successful, grounded outcomes.
 
 The target keeps the thought rather than only the call for the same reason. A
 VLM fine-tuned on actions alone drifts away from the language and visual
@@ -361,11 +359,53 @@ learning rate bounds how far the base can move. The `language` check is what
 keeps the pairing honest: without it the loss still covers the thought, but
 nothing requires the thought to describe the action actually taken.
 
+A recovery run is not a training set by itself. Marking the miss
+`train: false` removes that turn as a target, but the correction's window
+begins after the miss; the initial state exists only in the turn that was
+marked out. A session needs a correct run that starts from the initial state,
+or the policy never sees where the task begins. The recovery run supplies the
+correction; the correct run supplies the start. `trainingExamples` filters
+targets, not context, so a later turn still carries the failed result line.
+
 The prompt asks for the same short grounded observation the teacher targets
 carry — the pointer's cell, the control's cell and what it is, and what the
 last result line showed — so the instruction and the targets pull in the same
 direction. Restating the task is still forbidden, because the task is not
 evidence about the page.
+
+### Open-ended tasks
+
+The current teacher set names both the control and the value: type this name
+into the name field, tick the box, press Submit. That teaches the mapping from
+an explicit instruction to a pointer and a key, not the decision of which
+control carries the goal. The next curriculum should state the outcome — for
+example `Log in Grace`, `Subscribe with grace@example.com`, or `Find the
+cheapest plan` — and let the page's labels, state and result lines decide the
+path. The task setter still writes the completion check, but the check should
+name the outcome, not the batches; several paths may be correct.
+
+That changes what the loop has to judge. `verify` should accept any path that
+reaches the named outcome and should count the misses and recoveries rather
+than reject a run for one. The step critic is the right place to say whether a
+step advanced toward the goal, because the page's result line is local and the
+goal is not. The final rater still judges the last frame, but it is no longer
+the only signal: a run that eventually logs in after a wrong press is evidence
+of recovery, not a lower score for the detour.
+
+The useful order is a curriculum, not a jump: a page whose control is named in
+the task, then the same page with the goal only, then a page with more than one
+plausible control, then a deliberately awkward layout. The teacher should write
+the first goal-only runs; the self-improvement arm then supplies the runs where
+the policy found a different path. The task phrasing should vary within each
+stage, or the policy will learn the sentence rather than the goal.
+
+The language check needs the same change: when the task does not name a
+control, the thought cannot be required to name the control before it is
+discovered. It should name the cell it moves to and what the last result line
+reported, and the step critic decides whether that observation supports the
+step. The open loop already has the three readings it needs — task setter,
+step critic, final rater; what is missing is the goal-only task generator and
+the curriculum that introduces it.
 
 When a task starts, the app assigns the active adapter or, with a set
 probability, the candidate. A candidate run on a site it never trained on is
@@ -445,8 +485,10 @@ pushed formal-web commit.
 - How many evaluation runs and which margin make a reliable promotion?
 - Which share of older examples keeps earlier skills from fading?
 - When does training on pairs of successful and failed runs add value?
-- Does dropping a whole run for one batch that pressed on nothing cost more
-  self-generated data than it protects? A near-miss run's other turns are good.
+- Does a step-level critic agree with the page's result line often enough to
+  mark `train` without a person checking it?
+- Does a recovery run's correction teach the next run to retry, or only to
+  repeat the correction cell?
 - Would a required evidence contract — every control emits an id'd focus, input
   and click, every task ends in one named completion entry — make pages
   comparable without a rater at all?

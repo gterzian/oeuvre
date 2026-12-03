@@ -64,6 +64,10 @@ struct AgentSettings: Codable, Sendable {
     /// learning rates; a session over the same set again is how the policy gets
     /// more than forty updates out of forty verified examples.
     var trainingPasses: Int = 1
+    /// The optimizer step size. It is optional so a settings file written
+    /// before the field existed still loads, and a session records the value
+    /// it actually used in its manifest.
+    var trainingLearningRate: Double? = nil
     var trainingBatchSize: Int = 1
     var checkpointEverySteps: Int = 20
     var candidateEvaluationRuns: Int = 8

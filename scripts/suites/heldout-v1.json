@@ -1,0 +1,19 @@
+{
+  "name": "heldout-v1",
+  "runs": 3,
+  "timeout": 240,
+  "tasks": [
+    {
+      "environment": "hello-hedy",
+      "source": "examples/hello",
+      "name": "Hedy",
+      "task": "Enter Hedy in the name field, check the agreement, then submit."
+    },
+    {
+      "environment": "hello-ruth",
+      "source": "examples/hello",
+      "name": "Ruth",
+      "task": "Put Ruth in the name field, tick the box beside it, and send the form."
+    }
+  ]
+}

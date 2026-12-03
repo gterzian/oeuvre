@@ -73,7 +73,10 @@ public struct TrainingConfiguration: Sendable {
 
 public struct TrainingUpdate: Sendable {
     public var step: Int
+    /// The running mean over the session's steps.
     public var loss: Float
+    /// This step's own loss, before it joins the running mean.
+    public var stepLoss: Float = 0
     public var checkpoint: URL?
     /// The prepared sequence's length and image count, and MLX's memory
     /// counters after the step. `tokens` is the whole window the example
@@ -224,6 +227,7 @@ extension ModelRuntime {
                 progress(TrainingUpdate(
                     step: step,
                     loss: lossCount > 0 ? totalLoss / Float(lossCount) : 0,
+                    stepLoss: lossValue,
                     checkpoint: checkpoint,
                     tokens: length,
                     turn: labels.dim(-1),
