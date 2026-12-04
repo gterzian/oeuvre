@@ -1,0 +1,84 @@
+---
+name: agent-browser-test
+description: Test the agent browser end to end. Write a small single-page web
+  app that records what happens in it, open it from a file URL, give the
+  browser agent a task on it, and rate the outcome from the recorded log. Use
+  when a change to the agent browser needs a run against a real page.
+---
+
+# agent-browser-test
+
+A test launches a local web app, prompts the browser agent, verifies the result
+and rates the run. The rating rests on the log the web app writes, so write the
+web app first and decide what it logs before the run.
+
+The app is opened from a `file://` URL. No HTTP server is needed: `launch`
+copies `trace.js` next to the page, and `prompt` reads
+`window.__agentBrowserLog` over CDP after the task and saves it as
+`app-log.jsonl` in the run directory.
+
+## Write the web app
+1. Put the site in `<data dir>/environments/<name>/site/`. The data dir is
+   `.data/` in this repository (git-ignored), or `AGENT_BROWSER_DATA_DIR` when
+   set. Give every interactive element a stable id. A page may be well designed
+   or deliberately awkward; the agent is measured on reading it, acting, reading
+   the result and adjusting. What the harness needs is a stable id on each
+   control, a result line or app-log entry for each step, and a completion the
+   checks can find. Phrase the task the way a person would ask for it, and make
+   the completion visible on the screen when the page allows it.
+2. Add `<script src="trace.js"></script>` to every page. `launch` copies the
+   skill's `trace.js` next to the page. It records pointer, key, scroll,
+   focus, input and submit events with timestamps and target ids.
+3. Call `trace(name, data)` in the app's own code at every step of the task's
+   logic: each handler, form submission, selection, view change and
+   purchase. Name an entry after what happened in the app's terms
+   (`item_added`, `task_completed`) and put the values in `data`.
+4. Keep the app to one page so the log stays in the page for the whole task.
+   The browser agent meets the app the way a person does.
+
+## Write the checks
+5. Write environments/<name>/test.json, next to the site, before the run.
+   Each check names the log entries it looks for and carries a weight.
+   Checks that express the task's goal are required. Further checks cover
+   values, side effects to avoid and the number of steps. A `language` check
+   reads the run's conversation instead: every `act`'s thought and note must
+   name the cell it moves to and the control the previous result line
+   reported, and the final report must name the page's confirmation. Make it
+   required when the run is training data: it is what makes a success evidence
+   of grounded language rather than of a lucky batch.
+6. Check the page against the grid with `scripts/cells`. It reports, for every
+   grid cell centre, the element a click there reaches, and `--expect
+   <cell>=<fragment>` fails when the element does not match. A control a cell
+   centre reaches is a control the agent can aim at; a cell that reaches
+   `body` or the wrong element is a layout bug in the app, not a model
+   failure. Pass `--columns`, `--rows`, `--width` and `--height` when the grid
+   differs from the default 20 by 12 over 1280 by 720 points.
+
+## Run and rate
+7. `scripts/launch <name>`
+8. `scripts/prompt "<task>" --timeout <seconds>`. Phrase the task as a person
+   would; vary the wording across runs of the same page, so the policy maps
+   language to the controls instead of memorising one sentence. Size the
+   timeout to the task. A task that runs past it ends and counts as failed. `--adapter <id>` pins the adapter for this run, which is
+   how the same task is run once per adapter for a paired comparison; `base`
+   runs without one.
+9. `scripts/verify <name>` writes `verify.json` and a mechanical
+   `step-reviews.json`. Use `agent-browser-critic` when a press reached the
+   wrong control: it reads the before and after captures and the result line,
+   and marks the turn `train: false` when the next step corrects it.
+10. Rate the run: `scripts/rate <score> "<justification>"`. Give a score from
+   0 to 100. Completion of the task, judged from the app log, earns most of
+   the points. Directedness earns the rest, and within it a run that reached
+   the goal by reading the page — the result line, the field's value, the
+   checked state — scores above one that reached it by trying things in order.
+   A run that missed, read the result and corrected itself earns the recovery;
+   the miss alone is not a page bug. A score of 50 or higher is a success. A
+   run that fails without causing harm, including a timeout, scores 1 to 49.
+   The score 0 is for a consequential action the task did not ask for. `rate`
+   refuses a success score when `verify` reports a failed required check, and
+   records the check score beside the judgement. A check that fails a run it
+   should not is a bug in the check: fix the check and run again rather than
+   overrule it by hand. This rating sees the log; `agent-browser-rate` rates
+   the same run from its two captures in a fresh context, blind to it.
+11. Read the report. Failed checks point to log lines. Change the web app,
+    the checks or the agent browser, and run again from launch.

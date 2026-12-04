@@ -1,0 +1,166 @@
+#!/usr/bin/env node
+// Stage one prompt per actor turn: the capture before the batch, the action,
+// the page's real result line, and the capture after. The critic answers
+// whether the step landed and whether the turn should be a training target.
+//
+// Usage:
+//   scripts/prepare <run directory>
+//   scripts/prepare                 # the current run
+
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  currentRun,
+  parseArgs,
+  readJSON,
+  writeJSON,
+} from "../../agent-browser-test/scripts/lib.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+
+const promptVersion = 1;
+
+function promptFor({ task, step, thinking, note, actions, result, before, after }) {
+  return `You are reviewing one step of a browser agent run.
+
+The task:
+
+${task}
+
+Step ${step}.
+
+The agent's thought:
+
+${thinking || "(none)"}
+
+The agent's note:
+
+${note || "(none)"}
+
+The actions it sent:
+
+${JSON.stringify(actions, null, 2)}
+
+The page's result line:
+
+${result || "(none)"}
+
+The first image is the capture before the action. The second image is the
+capture after it. The grid and the tinted cell are an overlay drawn on the
+capture.
+
+Decide from the result line and the captures:
+
+- Did the action land on what it aimed at?
+- Did it advance the task, need a retry, or move backwards?
+- Should this assistant turn be a training target? Mark a miss false when the
+  next step corrects it; mark the correction true.
+- If it needs a retry, what batch should have been sent instead?
+
+Answer with JSON and nothing else:
+
+{"landed": true | false, "progress": "advance" | "retry" | "regress", "train": true | false, "correction": null | {"actions": [...], "note": "..."}, "reason": "<one or two sentences tied to the result line>"}
+`;
+}
+
+const parsed = parseArgs(process.argv.slice(2));
+let runDirectory = parsed.positional[0];
+if (!runDirectory) {
+  const run = await currentRun();
+  if (!run?.runDir) {
+    console.error("No run given and no current run. Pass the trajectory directory.");
+    process.exit(2);
+  }
+  runDirectory = run.runDir;
+}
+runDirectory = resolve(runDirectory);
+
+const conversation = await readJSON(join(runDirectory, "conversation.json"));
+const record = await readJSON(join(runDirectory, "record.json"));
+if (!conversation?.messages?.length) {
+  console.error(`No conversation.json in ${runDirectory}`);
+  process.exit(2);
+}
+if (!record?.steps?.length) {
+  console.error(`No record.json steps in ${runDirectory}`);
+  process.exit(2);
+}
+
+const stepByIndex = new Map(record.steps.map((step) => [step.index, step]));
+const steps = [];
+let lastCapture = null;
+for (let index = 0; index < conversation.messages.length; index += 1) {
+  const message = conversation.messages[index];
+  if (message.role === "user" && (message.imagePaths ?? []).length) {
+    lastCapture = message.imagePaths[0];
+    continue;
+  }
+  if (message.role !== "assistant") continue;
+  const act = (message.toolCalls ?? []).find((call) => call.name === "act");
+  if (!act) continue;
+  let argumentsJSON = {};
+  try {
+    argumentsJSON = JSON.parse(act.argumentsJSON ?? "{}");
+  } catch {
+    argumentsJSON = {};
+  }
+  const step = message.step;
+  const resultMessage = conversation.messages
+    .slice(index + 1)
+    .find((next) => next.role === "tool" && next.step === step);
+  const stepRecord = stepByIndex.get(step);
+  const after = stepRecord?.captures?.[0]
+    ?? conversation.messages
+      .slice(index + 1)
+      .find((next) => next.role === "user" && (next.imagePaths ?? []).length)
+      ?.imagePaths?.[0]
+    ?? null;
+  const before = lastCapture;
+  const entry = {
+    step,
+    thinking: message.thinking ?? "",
+    note: argumentsJSON.note ?? "",
+    actions: argumentsJSON.actions ?? [],
+    result: resultMessage?.content ?? "",
+    before,
+    after,
+  };
+  steps.push(entry);
+}
+
+const output = join(runDirectory, "step-critic");
+await mkdir(output, { recursive: true });
+await writeJSON(join(output, "steps.json"), {
+  preparedAt: new Date().toISOString(),
+  promptVersion,
+  task: record.task ?? conversation.task ?? "",
+  adapter: record.adapter ?? conversation.adapterID ?? "base",
+  steps,
+});
+
+const commands = [];
+for (const step of steps) {
+  const promptPath = join(output, `prompt-${step.step}.md`);
+  await mkdir(output, { recursive: true });
+  await writeFile(
+    promptPath,
+    promptFor({ ...step, task: record.task ?? conversation.task ?? "" })
+  );
+  const images = [step.before, step.after].filter(Boolean).map((path) => `"@${path}"`).join(" ");
+  const answer = join(output, `answer-${step.step}.txt`);
+  commands.push(
+    `pi --print --no-session --no-tools --model "$PI_PROVIDER/$PI_MODEL" ${images} "$(cat ${promptPath})" > ${answer}`
+  );
+  commands.push(
+    `node ${join(here, "record")} ${answer} --run ${runDirectory} --step ${step.step}`
+  );
+}
+
+await writeFile(
+  join(output, "commands.txt"),
+  commands.join("\n") + "\n"
+);
+process.stdout.write(
+  `prepared ${steps.length} step prompts in ${output}\n` + commands.join("\n") + "\n"
+);

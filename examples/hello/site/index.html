@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hello form</title>
+  <style>
+    /* A normal form, nudged onto the grid: 20 columns of 64 points and 12 rows
+       of 60. Each control is placed so a row's centre falls inside it, and the
+       inset lives inside the control rather than in a body margin, so the
+       leftmost column is part of the target as well:
+
+         input   0..448 x 120..160   row 3 centre 150, columns A..F
+         agree   0..448 x 180..240   row 4 centre 210, columns A..F
+         button  0..240 x 240..360   rows 5 and 6, centres 270 and 330, columns A..C
+    */
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 18px -apple-system, sans-serif; }
+    h1 { margin: 0; height: 60px; line-height: 60px; padding: 0 64px; font-size: 30px; }
+    label { display: block; }
+    /* The hint sits inside the field's own box, so the text that names the
+       field and the box that takes focus are the same target. */
+    .field { position: relative; width: 448px; height: 40px; margin-top: 60px;
+             border: 3px solid #6b7280; background: #eef2f7; }
+    .field .hint { position: absolute; left: 61px; top: 8px; line-height: 20px;
+                   color: #6b7280; }
+    .field input {
+      position: absolute; left: 0; top: 0; width: 100%; height: 100%;
+      padding: 0 58px; font-size: 18px; border: none; background: transparent;
+    }
+    label.agree {
+      width: 448px;
+      height: 60px;
+      line-height: 60px;
+      margin-top: 20px;
+      padding-left: 64px;
+    }
+    label.agree input { vertical-align: middle; margin: 0 10px 0 0; }
+    button {
+      display: block;
+      width: 240px;
+      height: 120px;
+      margin-top: 0;
+      font-size: 18px;
+      border: 1px solid #888;
+      background: #eee;
+    }
+    #result { height: 40px; line-height: 40px; margin-top: 20px; padding: 0 64px;
+              font-size: 26px; font-weight: 700; color: #0a7a3b; }
+  </style>
+</head>
+<body>
+  <h1>Hello form</h1>
+  <div class="field">
+    <span class="hint">Your name</span>
+    <input id="name" type="text" autocomplete="off">
+  </div>
+  <label class="agree">
+    <input id="agree" type="checkbox">
+    I agree to the greeting
+  </label>
+  <button id="submit" type="button">Submit</button>
+  <div id="result"></div>
+  <script src="trace.js"></script>
+  <script>
+    const nameInput = document.getElementById("name");
+    const agreeInput = document.getElementById("agree");
+    const result = document.getElementById("result");
+    const hint = document.querySelector(".field .hint");
+    // The hint stands in for a placeholder, which this engine does not paint:
+    // it goes away as soon as the field has the caret or a value.
+    nameInput.addEventListener("focusin", () => { hint.textContent = ""; });
+    document.getElementById("submit").addEventListener("click", () => {
+      const name = nameInput.value.trim();
+      const agree = agreeInput.checked;
+      trace("submitted", { name, agree });
+      if (!name) {
+        result.textContent = "Please enter a name.";
+        return;
+      }
+      if (!agree) {
+        result.textContent = "Please agree to the greeting.";
+        return;
+      }
+      result.textContent = `Hello ${name}!`;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,227 @@
+#!/usr/bin/env node
+// Stage the material for one rating. Two modes, both blind: the rater sees the
+// task and captures, never the app log, the trajectory, the agent's reply or an
+// earlier rating.
+//
+//   rate one run   — its first and last capture, the task: a score 0-100.
+//   compare two    — the same task performed twice, four captures: which run's
+//                    last capture better shows the task done, and how clearly.
+//
+// The comparison is the signal a margin needs. A free 0-100 drifts high and
+// clusters, so two runs differing by a few points cannot be told apart; asking
+// which is better, and how clearly, gives a preference whose scale is decided
+// by the question rather than by the rater's mood.
+//
+// Frames are best-fit into `imageDimension`, the scale the session applies
+// before its processor rounds to a patch multiple, so the rater sees at most
+// the detail the policy saw.
+//
+// Usage:
+//   scripts/prepare <run directory> [--dimension 768]
+//   scripts/prepare [--dimension 768]                 # the current run
+//   scripts/prepare <run A> --compare <run B>         # B for the active adapter
+
+import { execFileSync } from "node:child_process";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { currentRun, parseArgs, readJSON } from "../../agent-browser-test/scripts/lib.mjs";
+
+/// Bumped when a prompt changes, so a rating can be read against the
+/// instruction it was made from.
+const promptVersion = 2;
+const comparisonPromptVersion = 1;
+
+// The rater gets the task and the frames and nothing else: no score bands, no
+// page source, no log, no description of the run.
+function scorePrompt(task) {
+  return `Two captures of one web page: the first before an agent acted, the
+second after. The agent was given this task:
+
+${task}
+
+Rate how well the second capture shows the task done, from 0 to 100, and say
+what in the images led you there. The grid and the tinted cell are an overlay
+drawn on the capture.
+
+Answer with JSON and nothing else:
+
+{"score": <0-100>, "reason": "<one or two sentences>"}
+`;
+}
+
+function comparisonPrompt(task) {
+  return `Two runs of the same task, each with two captures: the first before
+the agent acted and the second after. The task:
+
+${task}
+
+The first two images are run A's before and after; the next two are run B's.
+
+Which run's second capture better shows the task done? Answer A or B with how
+clearly it is better, slight or clear; answer same with slight when the two are
+equally good. The grid and the tinted cell are an overlay drawn on the
+captures.
+
+Answer with JSON and nothing else:
+
+{"preference": "A" | "B" | "same", "strength": "slight" | "clear", "reason": "<one or two sentences>"}
+`;
+}
+
+async function firstAndLastCaptures(runDirectory) {
+  const record = await readJSON(join(runDirectory, "conversation.json"));
+  if (!record?.messages?.length) {
+    throw new Error(`No conversation.json in ${runDirectory}`);
+  }
+  const captures = record.messages
+    .filter((message) => (message.imagePaths ?? []).length > 0)
+    .map((message) => {
+      const paths = message.imagePaths;
+      return { first: paths[0], last: paths[paths.length - 1] };
+    });
+  if (captures.length === 0) {
+    throw new Error(`No captures in ${runDirectory}/conversation.json`);
+  }
+  const initial = captures[0].first;
+  const final = captures[captures.length - 1].last;
+  for (const path of [initial, final]) {
+    try {
+      await readFile(path);
+    } catch {
+      throw new Error(`Missing capture ${path}`);
+    }
+  }
+  return { initial, final, task: record.task ?? "", adapter: record.adapterID ?? "base" };
+}
+
+function stageFrame(source, destination, dimension) {
+  execFileSync("sips", ["-Z", String(dimension), source, "--out", destination], {
+    stdio: "ignore",
+  });
+}
+
+const parsed = parseArgs(process.argv.slice(2));
+const dimension = Number(parsed.options.get("dimension") ?? 768);
+if (!Number.isFinite(dimension) || dimension < 128) {
+  console.error("--dimension needs a pixel size, for example 768");
+  process.exit(2);
+}
+
+let runDirectory = parsed.positional[0];
+if (!runDirectory) {
+  const run = await currentRun();
+  if (!run?.runDir) {
+    console.error("No run given and no current run. Pass the trajectory directory.");
+    process.exit(2);
+  }
+  runDirectory = run.runDir;
+}
+runDirectory = resolve(runDirectory);
+
+const compareArgument = parsed.options.get("compare");
+const compareDirectory = typeof compareArgument === "string" ? resolve(compareArgument) : null;
+
+const provider = process.env.PI_PROVIDER ?? "";
+const model = process.env.PI_MODEL ?? "";
+const modelFlag = provider && model ? `--model ${provider}/${model} ` : "";
+const recordScript = new URL("record", import.meta.url).pathname;
+
+try {
+  const a = await firstAndLastCaptures(runDirectory);
+
+  if (!compareDirectory) {
+    const out = join(runDirectory, "frame-rating");
+    await mkdir(out, { recursive: true });
+    stageFrame(a.initial, join(out, "frame-initial.png"), dimension);
+    stageFrame(a.final, join(out, "frame-final.png"), dimension);
+    await writeFile(join(out, "prompt.md"), scorePrompt(a.task));
+    await writeFile(
+      join(out, "task.json"),
+      JSON.stringify(
+        {
+          mode: "score",
+          run: runDirectory,
+          task: a.task,
+          promptVersion,
+          dimension,
+          frames: { initial: join(out, "frame-initial.png"), final: join(out, "frame-final.png") },
+          rater: { provider, model },
+          stagedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ) + "\n"
+    );
+    console.log(
+      [
+        `staged ${out}`,
+        "",
+        "Rate it in a fresh context, with no tools, so it cannot read the log:",
+        "",
+        `pi --print --no-session --no-tools ${modelFlag}"@${join(out, "frame-initial.png")}" "@${join(out, "frame-final.png")}" "$(cat ${join(out, "prompt.md")})" > ${join(out, "answer.txt")}`,
+        "",
+        "Then record the answer:",
+        "",
+        `node ${recordScript} ${join(out, "answer.txt")} --run ${runDirectory}`,
+      ].join("\n")
+    );
+    process.exit(0);
+  }
+
+  const b = await firstAndLastCaptures(compareDirectory);
+  if (a.task !== b.task) {
+    console.error(
+      `The runs have different tasks, so a comparison would compare tasks.\n  A: ${a.task}\n  B: ${b.task}`
+    );
+    process.exit(2);
+  }
+
+  const out = join(runDirectory, "frame-comparison");
+  await mkdir(out, { recursive: true });
+  stageFrame(a.initial, join(out, "A-initial.png"), dimension);
+  stageFrame(a.final, join(out, "A-final.png"), dimension);
+  stageFrame(b.initial, join(out, "B-initial.png"), dimension);
+  stageFrame(b.final, join(out, "B-final.png"), dimension);
+  await writeFile(join(out, "prompt.md"), comparisonPrompt(a.task));
+  await writeFile(
+    join(out, "task.json"),
+    JSON.stringify(
+      {
+        mode: "comparison",
+        task: a.task,
+        promptVersion: comparisonPromptVersion,
+        dimension,
+        a: { run: runDirectory, adapter: a.adapter },
+        b: { run: compareDirectory, adapter: b.adapter },
+        frames: {
+          aInitial: join(out, "A-initial.png"),
+          aFinal: join(out, "A-final.png"),
+          bInitial: join(out, "B-initial.png"),
+          bFinal: join(out, "B-final.png"),
+        },
+        rater: { provider, model },
+        stagedAt: new Date().toISOString(),
+      },
+      null,
+      2
+    ) + "\n"
+  );
+  console.log(
+    [
+      `staged ${out}`,
+      `A is ${a.adapter} (${runDirectory})`,
+      `B is ${b.adapter} (${compareDirectory})`,
+      "",
+      "Compare them in a fresh context, with no tools:",
+      "",
+      `pi --print --no-session --no-tools ${modelFlag}"@${join(out, "A-initial.png")}" "@${join(out, "A-final.png")}" "@${join(out, "B-initial.png")}" "@${join(out, "B-final.png")}" "$(cat ${join(out, "prompt.md")})" > ${join(out, "answer.txt")}`,
+      "",
+      "Then record the answer:",
+      "",
+      `node ${recordScript} ${join(out, "answer.txt")} --run ${runDirectory} --compare`,
+    ].join("\n")
+  );
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(2);
+}

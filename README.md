@@ -1,2 +1,512 @@
-# oeuvre
-embodied browser use
+# Agent Browser
+
+An embodied browser use proof of concept: a small local model looks at a page
+as an image, acts through pointer and keyboard input, and the app shows the
+person the same frames. The harness is Swift with AppKit; formal-web is the
+engine, and MLX Swift runs Qwen3.5-2B-6bit on the Mac.
+
+## Build
+
+The repository expects the formal-web clone beside it (`../formal-web`) and
+the model snapshots in `../Models/`. `scripts/setup.sh` accepts that layout or
+clones formal-web at `formal-web.pin` and applies `patches/formal-web.patch`.
+
+```bash
+scripts/setup.sh
+scripts/build-app.sh
+open "dist/Agent Browser.app"
+```
+
+The app needs `AGENT_BROWSER_MODEL` (a local snapshot directory) and
+`AGENT_BROWSER_EXTENSIONS` (the directory holding `formal-web-content`,
+`formal-web-net` and `formal-web-graphics`) when it runs outside the bundle.
+`scripts/run-app.sh` fills both for the development layout.
+
+MLX's Metal kernels are compiled as part of the build by the toolchain the
+OS mounts under `/var/run/com.apple.security.cryptexd/mnt/`. A mount gets a new
+suffix on each boot, and a build plan cached against the old one fails with
+`unable to spawn process .../metal`. Removing
+`.build/out/Intermediates.noindex/XCBuildData` makes the next build plan
+against the mounted toolchain and keeps the compiled objects.
+
+## Run and test
+
+The coding agent uses the `agent-browser-test` skill in
+`.agents/skills/agent-browser-test/`. It writes a web app in the data
+directory, launches it, prompts the browser agent, verifies the app's log and
+rates the run. The CDP endpoint is off unless `--cdp-port` is passed; the test
+skill starts a launch with it on.
+
+The `agent-browser-rate` skill in `.agents/skills/agent-browser-rate/` rates a
+finished run from its task and its first and last captures, in a fresh context
+with no tools, so the number comes from what the policy could see rather than
+from the app log. It writes `frame-rating.json` next to `rating.json`; given two
+runs of one task it asks which is better instead, and writes
+`frame-comparison.json` with a signed delta.
+
+The `agent-browser-critic` skill reviews a run one step at a time: the capture
+before the batch, the page's result line, and the capture after. It writes
+`step-reviews.json`, marking a missed turn `train: false` so the correction
+that follows is the example and the miss stays only as context.
+
+`scripts/run-suite.mjs` runs a suite for one adapter and writes a pass-rate
+report. It installs each task's source, launches and prompts it, verifies every
+run, and never rates a run, so a held-out suite stays out of the training pool.
+The suite files are in `scripts/suites/`.
+
+The design document is `DESIGN.md`. The data directory is `.data/` in this
+repository: git-ignored, holding environments, trajectories, adapters and the
+app log. `scripts/run-app.sh` and `scripts/run-app-test.sh` point the app at
+it, and the test skill defaults to it. The app falls back to
+`~/Library/Application Support/agent-browser/` when nothing sets a data
+directory.
+
+## The pointer
+
+The agent has one pointer, and it is the body it moves around the page. It has
+a position in viewport points, it starts at the centre of the middle cell, it
+survives between batches, and every capture shows it as the cell that holds it:
+tinted and outlined, with a dot at the exact point inside it. Actions address
+the page two ways. The primary one names the cell — `{"type":"move","cell":"C3"}`
+then `{"type":"click"}`, or `{"type":"click","cell":"C4"}` — which the base
+model can already do. The secondary one steps whole cells from the pointer
+(`{"type":"move","cells":{"x":2,"y":-1}}`) or nudges by points
+(`{"type":"move","dx":8,"dy":-6}`); that is the counting skill training is for,
+and the base model reads it as a position rather than a step, which is why it
+replayed the same delta into the corner on run `20261129-143310-hello-E92F31`.
+
+The overlay keeps the cell names in the corners and along the edges, because
+naming a cell needs them, and the active cell is drawn over them. The result
+reports the pointer in points (`pointer at (672, 390)`) and the focused
+element.
+
+Every `act` result ends with the pointer's point and with the page's own
+account of the batch:
+
+```
+1 move C3: delivered
+2 click at pointer: delivered
+pointer at (160, 150)
+press input#name, focus input#name value "Ada"
+```
+
+`press` is the element the last press landed on and `focus` the element that has
+focus after the batch; both come from a listener the harness installs in the
+page, because this engine does not expose `document.activeElement` or
+implement `focus()` (the `:focus` style itself exists). A batch that pressed on nothing reads `press none`, and typing that
+went nowhere keeps the value empty. The agent is told to finish from what the
+page shows — the newest capture and this line — rather than from its own actions
+having been delivered.
+
+A batch that parses to no action still returns a capture, and its result names
+what arrived and the shape that was expected, because a small model that gets
+the arity wrong repeats the same call for every turn otherwise:
+
+```
+no valid actions: the call put type, cells at the top level instead of inside an actions array
+```
+
+## Turn cost
+
+Each task keeps one chat session so the KV cache survives between turns: a turn
+prefills the tool result and the new capture instead of the whole window and its
+images. Every turn writes one line to the app log, which is the measurement to
+read before and after a change:
+
+```
+model turn prompt=2651 cached=0 generated=207 reused=false first=2.1s total=4.0s rate=114/s
+```
+
+`cached` is the part of the prompt the cache already held; a turn with
+`cached=0` rebuilt the prompt cache. A task that outgrows the window, changes
+adapter or starts over begins a new session and pays the full prefill again.
+`rate` is the decode rate, `generated` over the turn's time less `first`, so a
+snapshot's weight bytes can be compared without the prefill in the number: on
+this task the 0.8B snapshot decodes at 76/s at 8 bits and 110-114/s at 4 bits.
+
+`maxTokens` in `settings.json`, `--max-tokens` on the launch or the settings
+window's "Max tokens / turn" field sets what one turn may generate, thinking
+block included; absent means 4096. A turn that spends the budget inside its
+reason has nothing left for the call it was reasoning towards, and the run ends
+there.
+
+Measured on run `20261129-142446-hello-786C86` (12 turns): `reused=true` on the
+turns whose window only grew, yet `cached=0` throughout, with `prompt` climbing
+2297 → 5058 and `first` 10.6 s → 22.5 s. Session reuse is in place and the
+condition holds, but a turn that adds a capture carries new media, and this
+model cannot split prepared media, so the library re-prefills. In that run,
+from the fourth capture on, `reused` also goes false: the window drops the
+image of the oldest capture once there are more than `recentCaptures`, which
+changes an earlier message and with it the prefix. Getting the win needs one
+of: prepared-media splitting for this model, a window whose earlier messages
+are never rewritten, or fewer images per turn. The default window now keeps
+one capture, so a turn carries one image and the previous capture becomes a
+text line; that keeps the prompt smaller but rewrites an earlier message on
+every capture, so reuse is not the lever while the model cannot split media.
+
+## Training
+
+The app trains a LoRA adapter from rated trajectories while no task runs. The
+base snapshot is only read; a checkpoint is a few megabytes and lives beside
+the trajectories, never in the model directory. The data directory is
+git-ignored, so neither the weights nor the runs reach the repository.
+
+| file | holds |
+| --- | --- |
+| `.data/adapters/<id>/adapters.safetensors` | the LoRA weights, with the step they hold in their safetensors metadata |
+| `.data/adapters/<id>/checkpoint.json` | `{"step": N}` for adapters written before the step moved into the weights |
+| `.data/adapters/<id>/session.json` | the runs an unfinished session trains on, so it resumes |
+| `.data/adapters/<id>/adapter_config.json` | fine-tune type, layers, rank, scale |
+| `.data/adapters/<id>/manifest.json` | base model, parent, hyperparameters, status |
+| `.data/adapters/state.json` | active and candidate adapter, ratings, preferences, step budget |
+| `.data/adapters/experience.json` | trajectories already turned into examples |
+
+A run directory carries the evidence its rating is made from:
+
+| file | holds |
+| --- | --- |
+| `trajectories/<run>/conversation.json` | the window, the turns, the captures |
+| `trajectories/<run>/captures/step-<n>-<m>.png` | the page after each batch, with the grid and pointer |
+| `trajectories/<run>/app-log.jsonl` | what the page itself recorded |
+| `trajectories/<run>/verify.json` | the checks evaluated from that log, and their score |
+| `trajectories/<run>/step-reviews.json` | the per-step critic's `landed` and `train` marks |
+| `trajectories/<run>/rating.json` | the judged 0-100, the reason, and the check score it was made beside |
+| `trajectories/<run>/frame-rating.json` | the blind 0-100 from the task and the first and last capture |
+| `trajectories/<run>/frame-comparison.json` | the preference between this run and another of the same task, as a signed delta |
+
+Training is off unless `trainingEnabled` is true in the data directory's
+`settings.json` or the app is started with `--training`. A session starts when
+the trainer finds at least `trainingSessionExamples` new examples and no task
+is running. One example is one step, and a session goes over its examples
+`trainingPasses` times, so forty examples over three passes is 120 optimizer
+updates from one verified set. `trainingLearningRate` sets the Adam step size;
+when it is absent the session uses `1e-5`, and the manifest records the value
+the session actually used. The per-step log line carries both the running mean
+`loss=` and that step's `step_loss=`.
+
+Two sources feed a session. A teacher run bootstraps the environment and its
+rating never moves the candidate comparison. A model run that the coding agent
+rates at 50 or higher is collected the same way and does move it. Within a
+run, `step-reviews.json` selects the assistant turns that are targets; a miss
+the critic marks `train: false` is context for the correction that follows.
+Dropping the teacher set therefore removes the bootstrap, not the
+self-improvement arm: the trainer still watches model runs, promotes a
+candidate when it beats the active adapter over `candidateEvaluationRuns` (or
+by the mean of its paired preferences), and discards it otherwise.
+
+A step's cost is the sequence the example presents: the system prompt, the
+history and the captures. Training renders captures at the session's
+`imageDimension` (768), not at their native size, and the app bounds MLX's
+freed-buffer cache with `Memory.cacheLimit` (512 MiB) so a long session does not
+retain a buffer for every shape it has seen. The window keeps one capture
+(`recentCaptures`, default 1), so every example carries one image; raising the
+count multiplies the image tokens of the prefill. Each step logs
+`tokens= turn= images= active= cache= peak=`: `tokens` is the window, `turn`
+the assistant turn the loss covers. The window is only prefilled, so `turn`,
+not `tokens`, is what the backward pass holds.
+
+The 4B teacher session on the fixed page: windows of 2788 to 3561 tokens with
+turns of 166 to 217 positions, 17 to 19 seconds per step, peak 5143 MB
+(`active` 2930 MB, `cache` at its 512 MB ceiling). The step forwards the turn
+as one causal query against the prefilled context; on the training fixture
+(one real turn repeated, 4 examples × 3 passes) the same step ran 12 steps in
+183.9 s with a 4.8 GB peak and about 45% CPU, against 313.6 s, 7.6 GB and one
+core in the Metal submit path when the turn was walked one token at a time.
+
+The first 40-example session is also how the loss reads: the running mean fell
+from 1.69 to 1.14, and per example the same turn position in each of the ten
+runs fell
+monotonically (first turn 1.69 to 1.02, fourth 1.18 to 0.87). Comparing the
+same position across runs is what separates the loss moving from the examples
+getting easier, since each run is the same page and task shape with another
+name.
+
+### Teacher runs
+
+`scripts/teacher.mjs` records a run the coding agent drives itself. `start`
+creates the task and opens the page; `act --file <batch.json>` submits one
+batch of `actions`, a `note` and a `thinking` trace; `finish` closes the run.
+The batch runs through the same `ActionPlayer`/`CaptureService` path as the
+model's `act` tool, so every example is a real pointer position, a real result
+line and a real capture. Nothing is fabricated from an earlier run. The page may
+be well designed or deliberately awkward; the task is phrased the way a person
+would ask it, and the run is useful when it reads the screen, observes the
+result and adjusts.
+
+The `thinking` text is the grounded reasoning the target learns: it reads the
+capture and the previous result line, names the pointer's cell and the target's
+cell, and states the next embodied step. The trainer renders the target
+assistant turn through the same chat template and `BrowserPrompt.tools` the
+session uses, so the model learns the XML function-call dialect it is asked for
+and the `<think>` block before the call. A conversation records
+`"teacher": true`, which keeps its rating out of the active/candidate
+comparison while still supplying examples.
+
+```bash
+scripts/teacher.mjs start hello "Type Ada into the name field, tick the agree checkbox, then click Submit."
+scripts/teacher.mjs act --file /tmp/batch.json
+scripts/teacher.mjs finish "The page shows Hello Ada! ..."
+.agents/skills/agent-browser-test/scripts/verify hello
+.agents/skills/agent-browser-test/scripts/rate 100 "Every check passed from the page log."
+```
+
+### Compare two bases on one teacher set
+
+The 2B/4B comparison holds the data constant: one teacher set on the fixed
+hello page, generated once, copied into a second data directory with the
+absolute `imagePaths` rewritten, and rated identically. Each directory keeps
+its own `state.json`, `experience.json` and adapters, because a data directory
+names one candidate. The set is asked in rotating paraphrases and every
+environment requires the `language` check, so a run is evidence of grounded
+language, not only of the right page state.
+
+```bash
+.data/grounded-4b/    # 10 teacher runs, 40 examples, trained on the 4B
+.data/grounded-2b/    # the same runs, image paths rewritten, trained on the 2B
+.data/compare-4b/     # the earlier single-phrasing round, kept with its checkpoint
+```
+
+Both use `trainingPasses: 3` and `trainingSessionExamples: 40` (120 steps),
+`candidateAssignmentProbability: 0` so only `--adapter` chooses, and
+`candidateEvaluationRuns: 99` so the promotion gate cannot discard a candidate
+during the experiment. The checkpoints stay under
+`.data/compare-<base>/adapters/<candidate-id>/`; they are data, not session
+artifacts, and are not removed with a test run. A winner is carried into the
+default store by copying its directory into `.data/adapters/` and naming it as
+`active` in `.data/adapters/state.json`.
+
+| base | candidate | hyperparameters |
+| --- | --- | --- |
+| Qwen3.5-4B-MLX-4bit | `candidate-1796275647` (grounded round) | rank 8, scale 2, lr 1e-5, 3 passes |
+| Qwen3.5-4B-MLX-4bit | `candidate-1796273478` (earlier round, stopped) | rank 8, scale 2, lr 1e-5, 3 passes |
+
+Held-out tasks (`hello-hedy`, `hello-ruth`, and a fresh copy of
+`examples/hello/site`) are run three times per adapter with `--adapter`
+pinned, and `verify` decides the pass rate. Before any adapter, the 4B base
+passed `hello-hedy` 100% once (5 turns). The adapter runs and the 2B side are
+the remaining work.
+
+### Run a session
+
+```bash
+cd /Users/Gregory/Projects/oeuvre
+cp .data/settings.training.json .data/settings.json   # session size and budget
+scripts/build-app.sh                                  # after a source change
+scripts/run-app-test.sh                               # outside the sandbox
+```
+
+A second terminal shows the progress:
+
+```bash
+tail -f .data/app.log        # trainer waiting|training|stopped|candidate ...
+```
+
+The first step's `elapsed=` is measured from the start of the session and
+includes Metal kernel compilation, so take the difference between two
+`elapsed=` values as the cost of one example.
+
+### Run a fixture session
+
+A change to the training step is checked on a handful of examples before a
+real teacher set, in a data directory of its own:
+
+```bash
+node scripts/training-fixture.mjs            # writes .data/smoke-train/
+AGENT_BROWSER_DATA_DIR=$PWD/.data/smoke-train \
+  scripts/run-app-test.sh 2> /tmp/training-fixture-stderr.log
+```
+
+The fixture copies one real assistant turn — its window, its capture and its
+`<think>` block plus tool call — once per example, so every step is the same
+window and the same target. A step's `turn=` is then the whole cost of the
+backward pass, the loss should come out finite and near the same value on
+every step, and `peak=` should stay flat. The repetition is the only invented
+part: its ratings record `"synthetic": true`, which keeps them out of the
+active/candidate comparison, and an adapter it produces is a fixture artifact
+rather than evidence about the model. `--count`, `--step` and `--source` size
+the fixture; `--data-dir` puts it somewhere else.
+
+### Evaluate the candidate
+
+A finished session leaves its last checkpoint as the candidate, and a task
+uses it while `candidateAssignmentProbability` is above zero.
+
+```bash
+.agents/skills/agent-browser-test/scripts/launch hello
+.agents/skills/agent-browser-test/scripts/prompt \
+  "Type Ada into the name field, tick the agree checkbox, then click Submit." --timeout 300
+.agents/skills/agent-browser-test/scripts/verify hello
+.agents/skills/agent-browser-test/scripts/cells \
+  --expect C3=name --expect C4=agree --expect B5=submit
+.agents/skills/agent-browser-test/scripts/rate 85 "Reason from the app log."
+```
+
+#### A paired evaluation
+
+A candidate is judged by preference where a preference exists: run one task
+once per adapter, then ask which run shows the task done better.
+
+```bash
+.agents/skills/agent-browser-test/scripts/launch hello
+.agents/skills/agent-browser-test/scripts/prompt "<task>" --timeout 300 --adapter <active id>
+.agents/skills/agent-browser-test/scripts/verify hello
+.agents/skills/agent-browser-test/scripts/rate 100 "Every check passed."
+ACTIVE_RUN=$(node -e 'console.log(require("./.data/current-run.json").runDir)')
+
+.agents/skills/agent-browser-test/scripts/launch hello          # a fresh page
+.agents/skills/agent-browser-test/scripts/prompt "<task>" --timeout 300 --adapter <candidate id>
+.agents/skills/agent-browser-test/scripts/verify hello
+.agents/skills/agent-browser-test/scripts/rate 100 "Every check passed."
+CANDIDATE_RUN=$(node -e 'console.log(require("./.data/current-run.json").runDir)')
+
+node .agents/skills/agent-browser-rate/scripts/prepare "$CANDIDATE_RUN" --compare "$ACTIVE_RUN"
+# run the command it prints, then
+node .agents/skills/agent-browser-rate/scripts/record <answer file> --run "$CANDIDATE_RUN" --compare
+```
+
+The candidate goes first because the comparison is written into its run, where
+the trainer reads it when it collects that run. The preference then replaces
+the rating-mean comparison: with `candidateEvaluationRuns` pairs averaging at
+least `candidateMargin` in the candidate's favour, and its own ratings at a
+success mean, it becomes the active adapter. Without pairs the rating means
+still decide, so a candidate evaluated the old way is not blocked.
+
+### Stop a session
+
+```bash
+scripts/stop-app.sh          # or Cmd-Q; both wait for a step boundary
+rm -rf .data/adapters/candidate-* .data/adapters/experience.json
+```
+
+The trainer consumes a trajectory the first time it collects it, so an
+interrupted session leaves those examples marked in `experience.json` and no
+session ever starts again until it is removed. The trajectories themselves
+stay, so the examples are rebuilt on the next launch; nothing needs
+generating twice.
+
+### What the teacher data has to teach
+
+Run `20261129-142446-hello-786C86` is the failure this data is aimed at. The
+page was correct for the goal, the pointer counted exactly as asked, and the
+model still failed:
+
+- it moved one cell per turn — `(-5,-1)`, `(-3,-1)`, `(-1,-1)` — instead of
+  counting once to the control;
+- its first three batches moved without pressing, then it pressed without
+  moving, five times at the same point;
+- it stopped at `(32, 150)`, which was outside every control at the time, and
+  kept clicking there;
+- every result carried `focus none`, and it typed twice into nothing without
+  reacting;
+- it reported "Clicking the Submit button" while the pointer was in the empty
+  margin, and never quoted the page.
+
+Run `20261129-144243-hello-43FA33`, with cell names back as the vocabulary, went
+back to four batches and reached two of the three controls — the agreement row
+(`focus input#agree`) and the button (`#submit`) — and still failed, twice over:
+it pressed the name field's *label* row, which this engine focuses only for
+checkboxes, and it reported success by reading the error text off the page
+("The form now shows 'Please enter a name' which indicates the submission was
+processed"). So the habits above stand, and two more join them: press the
+control's own box, not the text above it, and never report success from a page
+that is asking for something.
+
+So a teacher example has to show the habit, not just the endpoint:
+
+1. one batch per sub-task: move, press and type together, then look;
+2. one move that lands inside the control, preferably near its middle;
+3. `focus none` in the result means the press hit nothing: move, then press;
+4. never press twice at the same point without moving;
+5. close from the page: quote what the page shows (`Hello Ada!`), never a
+   restatement of the actions that were sent;
+6. moving is not acting: a move changes nothing until a press follows it, so a
+   batch that moves and then types must press in between. The result says so
+   outright — `press none, focus none (the keys went nowhere)` — and run
+   `20261129-145222-hello-DA3D0E` shows the base model doing it anyway.
+
+### Known limits
+
+- Promotion on paired preferences has not run end to end. The code path exists —
+  pinned adapters, `frame-comparison.json`, the margin from the mean delta — but
+  no candidate has been evaluated that way yet, so the first three pairs are its
+  first test. A pair also costs two runs of one task plus their ratings, so
+  `candidateEvaluationRuns` pairs is twice that many runs.
+- The training set still comes from the fixed hello page. The agent has seen
+  no crowded or misleading layout, and a policy trained here says nothing about
+  how it behaves on one until recovery pages enter the set.
+- Teacher tasks name the control and the value. Goal-only tasks (`Log in
+  Grace`, `Find the cheapest plan`) are the next curriculum; they need outcome
+  checks that accept several paths and a step critic that judges local
+  progress against the goal.
+- A recovery run must be paired with a correct run. Filtering the miss out of
+  the targets leaves the correction's window starting after the miss, so the
+  initial state has no example unless another run supplies it.
+- A session is one pass over the examples, one at a time: 40 examples is 40
+  sequential steps, and no batching.
+- The chat template always appends a generation prompt, so an example that ends
+  with the assistant turn is rendered with `<|im_start|>assistant\n<think>\n`
+  after its last `<|im_end|>\n`. The loss covers those trailing tokens: the
+  example ends by asking for a next turn rather than with the reply.
+- A task that starts mid-session stops the trainer at the step boundary; the
+  session stays resumable and continues when no task runs. A session that
+  crashes resumes from its last checkpoint on the next start.
+- A GPU command-buffer timeout terminates the process inside a training step.
+  The checkpoint written before it is what the next start resumes from.
+- A model turn that adds a capture image re-prefills the whole window. The
+  session keeps its KV cache, but Qwen35 has no `PreparedInputSplitting`, so
+  mlx-swift-lm rebuilds on new media; `cached=` stays 0 and time to first token
+  grows with the transcript. A Qwen35 media splitter would make turns after the
+  first append-only.
+- A click that lands on text produces pointer events with no element target in
+  the page's trace, so a click on a label's words counts as a pointer miss in
+  `verify` even though it toggled the control. Give a target text an id, or read
+  the click as a hit only when the trace names an element.
+- `getBoundingClientRect` returns a zero rect for every element in this engine,
+  so `scripts/cells` reports no targets, and `element.focus()` leaves
+  `document.activeElement` null. The engine's pointer press is the reliable
+  account: press a cell centre in a teacher batch and read the `press`/`focus`
+  result lines. The harness records those events itself rather than asking the
+  page. These are `formal-web` gaps, not the harness's contract: fix them in
+  `formal-web/` with an engine test, and delete the harness workaround once the
+  engine provides the API. A workaround that remains is temporary and recorded
+  here as such.
+- `verify`'s `language` check reads the trajectory: every `act`'s thought and
+  note must name the cell it moves to and the control the previous result line
+  reported, and the final report must name the page's confirmation. A run that
+  fails it cannot score a success or supply examples. Paraphrased tasks are in
+  the teacher set; an absent-control task is the remaining data work.
+
+- Loading a LoRA adapter on Qwen3.5 aborts the process in the first prefill.
+  MLX dies on `[matmul] Last dimension of first input with shape (1,442,2048)
+  must match second to last dimension of second input with shape (1024,8)` — a
+  1024-wide thing meets a 2048-wide activation — and the process is gone before
+  the first token. The only structural difference from the run that works is
+  the Qwen3.5 GDN four-projection fusion: the model fuses `in_proj_qkv`, z, a
+  and b into one physical quantized linear at load and keeps them as
+  storage-sharing views (`Qwen35.swift`, `FusedQuantizedLinear.swift`), and the
+  adapter replaces those views with `QLoRALinear` wrappers. Which of the two
+  holds the wrong width is not established. Starting the app with
+  `MLX_QWEN_FOUR_GDN=0` leaves the projections unfused and the adapter loads,
+  generates and is recorded in the run's `adapterID`. The fusion is the
+  library's, so the fix belongs in `mlx-swift-lm`; the env var is the harness's
+  workaround until it lands.
+- The first 0.8B session taught the call shape nothing usable. `Qwen3.5-0.8B-4bit`
+  on the 40-example hello set (3 passes, 120 steps, loss 1.6133 → 0.8646, final
+  `step_loss` 0.4439, 1.69 GB peak, about 9 s a step) started from a base that
+  already put the action object one level too high, and after the session it
+  blended the `act` and `capture` schemas: batches of `{cell, text}` entries
+  with no `type`, plus a `capture` key inside `actions`, repeated unchanged for
+  nine steps while the pointer stayed in K7. The 8-bit 0.8B sends a well-formed
+  three-action batch on the same page, which is the reason to prefer it as a
+  base for the same set. A session this size fits the loss; it does not fit the
+  grammar.
+- The loop has no step budget of its own: a model that repeats a batch forever
+  keeps running until the person or a task timeout stops it, and `verify`'s
+  `budget` check only scores the run afterwards.
+
+## Status
+
+The app builds and the test skill is in place. The first launch, the model
+warm-up and a full run need a session outside the sandbox: MLX builds its
+Metal library on first use, and the formal-web helper processes need their
+Mach bootstrap environment. See `formal-web/AGENTS.md` for the sandbox note.

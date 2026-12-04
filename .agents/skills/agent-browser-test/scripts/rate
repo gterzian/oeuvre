@@ -1,0 +1,53 @@
+#!/usr/bin/env node
+import { join } from "node:path";
+import { currentRun, parseArgs, readJSON, writeJSON } from "./lib.mjs";
+
+const parsed = parseArgs(process.argv.slice(2));
+const score = Number(parsed.positional[0]);
+const justification = parsed.positional.slice(1).join(" ").trim();
+if (!Number.isFinite(score) || score < 0 || score > 100 || !justification) {
+  console.error('Usage: scripts/rate <0-100> "<justification>"');
+  process.exit(2);
+}
+const runMeta = await currentRun();
+if (!runMeta?.runDir) {
+  console.error("No run to rate.");
+  process.exit(2);
+}
+
+// The checks are evaluated from the page's own log, so a run whose required
+// checks failed cannot be rated a success: that number would enter training as
+// evidence the log contradicts. The remedy is to fix the run, or to fix the
+// check when the check is what is wrong — never to overrule the check by hand.
+// Everything above that line stays a judgement, and the evidence it was made
+// from is recorded beside it.
+const verify = await readJSON(join(runMeta.runDir, "verify.json"));
+if (verify?.requiredFailed && score >= 50) {
+  const checkScore = ((verify.score ?? 0) * 100).toFixed(1);
+  console.error(
+    `verify reports a failed required check (check score ${checkScore}%). ` +
+      "Rate the run below 50, fix the run, or fix the check and run again."
+  );
+  process.exit(2);
+}
+
+const rating = {
+  score,
+  justification,
+  success: score >= 50,
+  ratedAt: new Date().toISOString(),
+  run: runMeta.runDir,
+  checks: verify
+    ? {
+        verdict: verify.verdict,
+        score: verify.score,
+        requiredFailed: Boolean(verify.requiredFailed),
+        pointerMissShare: verify.pointerMissShare,
+      }
+    : null,
+};
+await writeJSON(join(runMeta.runDir, "rating.json"), rating);
+process.stdout.write(`rated ${score}/100: ${justification}\n`);
+if (!verify) {
+  process.stdout.write("no verify.json for this run: the rating records the judgement alone\n");
+}
