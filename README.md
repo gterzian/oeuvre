@@ -122,7 +122,9 @@ model turn prompt=2651 cached=0 generated=207 reused=false first=2.1s total=4.0s
 adapter or starts over begins a new session and pays the full prefill again.
 `rate` is the decode rate, `generated` over the turn's time less `first`, so a
 snapshot's weight bytes can be compared without the prefill in the number: on
-this task the 0.8B snapshot decodes at 76/s at 8 bits and 110-114/s at 4 bits.
+this task the 0.8B snapshot decodes at 76/s at 8 bits and 110-114/s at 4 bits;
+with `MLX_QWEN_FOUR_GDN=0` the 8-bit snapshot reads 67-69/s on a 4-5k-token
+prompt.
 
 `maxTokens` in `settings.json`, `--max-tokens` on the launch or the settings
 window's "Max tokens / turn" field sets what one turn may generate, thinking
@@ -490,16 +492,26 @@ So a teacher example has to show the habit, not just the endpoint:
   generates and is recorded in the run's `adapterID`. The fusion is the
   library's, so the fix belongs in `mlx-swift-lm`; the env var is the harness's
   workaround until it lands.
-- The first 0.8B session taught the call shape nothing usable. `Qwen3.5-0.8B-4bit`
-  on the 40-example hello set (3 passes, 120 steps, loss 1.6133 → 0.8646, final
-  `step_loss` 0.4439, 1.69 GB peak, about 9 s a step) started from a base that
-  already put the action object one level too high, and after the session it
-  blended the `act` and `capture` schemas: batches of `{cell, text}` entries
-  with no `type`, plus a `capture` key inside `actions`, repeated unchanged for
-  nine steps while the pointer stayed in K7. The 8-bit 0.8B sends a well-formed
-  three-action batch on the same page, which is the reason to prefer it as a
-  base for the same set. A session this size fits the loss; it does not fit the
-  grammar.
+- A 40-example session does not install the call grammar. Both 0.8B snapshots
+  were trained on the same hello set — 10 rated teacher runs, 3 passes, 120
+  steps — and neither ended with a usable batch shape.
+  `Qwen3.5-0.8B-4bit` (loss 1.6133 → 0.8646, final `step_loss` 0.4439, 1.69 GB
+  peak, about 9 s a step) started from a base that already put the action
+  object one level too high and after the session blended the `act` and
+  `capture` schemas: batches of `{cell, text}` entries with no `type`, plus a
+  `capture` key inside `actions`, repeated unchanged for nine steps while the
+  pointer stayed in K7. `Qwen3.5-0.8B-8bit` (loss 1.6354 → 0.8277, 2.05 GB peak,
+  5.6 s a step) started from a base that emits a well-formed
+  `move`/`type`/`click` batch and lost that shape: `{cell, text}` entries with
+  the click and drag fields lifted to the top level, typing the page's own text
+  ("Hedy", "agree to the greeting", "Submit") into A1..A6 while every result
+  line said `press none, focus none`; its single press, late in the run, landed
+  on `div#result`.
+  On the same task in the same data directory the 8-bit base keeps the schema
+  and aims each press at the page's title, C1, which reads `press h1`, and
+  types into it without a caret; the adapter never moves the pointer at all. A
+  session this size fits the loss; it does not fit the grammar, and the base
+  snapshot keeps more of the call shape than either candidate does.
 - The loop has no step budget of its own: a model that repeats a batch forever
   keeps running until the person or a task timeout stops it, and `verify`'s
   `budget` check only scores the run afterwards.
