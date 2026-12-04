@@ -54,6 +54,12 @@ public struct TrainingConfiguration: Sendable {
     /// the same system prompt, so the model learns the format it is asked
     /// for rather than a format that only appears in the targets.
     public var tools: [ToolSpec]
+    /// Whether the session thinks, and so whether the chat template opens a
+    /// think block at the generation prompt. It must equal the session's
+    /// setting: a template rendered without it defaults per model family —
+    /// off for the 0.8B and 2B snapshots, on for the 4B and 9B — and a target
+    /// rendered against the other default does not follow the prompt.
+    public var thinking: Bool
 
     public init(
         checkpointEvery: Int = 20,
@@ -62,12 +68,14 @@ public struct TrainingConfiguration: Sendable {
             loraParameters: .init(rank: 8, scale: 2.0, dropout: 0.0)
         ),
         learningRate: Float = 1e-5,
-        tools: [ToolSpec] = []
+        tools: [ToolSpec] = [],
+        thinking: Bool = true
     ) {
         self.checkpointEvery = checkpointEvery
         self.adapterConfig = adapterConfig
         self.learningRate = learningRate
         self.tools = tools
+        self.thinking = thinking
     }
 }
 
@@ -170,7 +178,8 @@ extension ModelRuntime {
                     input: UserInput(
                         chat: promptMessages + [example.target],
                         processing: imageProcessing,
-                        tools: configuration.tools)
+                        tools: configuration.tools,
+                        additionalContext: ["enable_thinking": configuration.thinking])
                 )
                 // Prepare the prompt alone to find where the assistant turn
                 // begins. The target is rendered by the same template as the
@@ -182,13 +191,24 @@ extension ModelRuntime {
                     input: UserInput(
                         chat: promptMessages,
                         processing: imageProcessing,
-                        tools: configuration.tools)
+                        tools: configuration.tools,
+                        additionalContext: ["enable_thinking": configuration.thinking])
                 )
                 let fullTokens = fullInput.text.tokens
                 let promptTokens = promptInput.text.tokens
                 let length = fullTokens.dim(-1)
                 let promptCount = promptTokens.dim(-1)
                 guard promptCount > 1, length > promptCount else { continue }
+                // The prompt render is only a prefix of the full render when
+                // both are rendered under the same template context. A family
+                // whose default differs from the session's would otherwise
+                // shift the labels a few tokens into the target and train the
+                // model to answer a prompt it never sees.
+                let renderedTokens: [Int32] = fullTokens.asArray(Int32.self)
+                let promptRendered: [Int32] = promptTokens.asArray(Int32.self)
+                guard renderedTokens.count >= promptCount,
+                      Array(renderedTokens[0 ..< promptCount]) == promptRendered
+                else { throw TrainError.promptIsNotTargetPrefix }
                 let labels = fullTokens[0..., promptCount...]
                 // The prefix is everything before the assistant turn. Its last
                 // token is held back from the prefill: its logits are the first
@@ -403,6 +423,7 @@ enum TrainError: Error, LocalizedError {
     case contextPrefillDidNotComplete
     case contextPrefillLostState
     case lossIsNotFinite
+    case promptIsNotTargetPrefix
 
     var errorDescription: String? {
         switch self {
@@ -410,6 +431,8 @@ enum TrainError: Error, LocalizedError {
         case .contextPrefillDidNotComplete: "The prompt prefill left tokens for the caller to evaluate."
         case .contextPrefillLostState: "The prompt prefill returned no position state for the turn."
         case .lossIsNotFinite: "A training step produced a non-finite loss."
+        case .promptIsNotTargetPrefix:
+            "The prompt render is not a prefix of the example's full render, so the target's first tokens do not follow the prompt."
         }
     }
 }
