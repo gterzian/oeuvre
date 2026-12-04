@@ -46,8 +46,10 @@ public actor ModelRuntime {
         /// What one turn may generate, thinking block included. A turn that
         /// spends the whole budget inside the reason has no room left for the
         /// tool call it was reasoning towards, and a turn that stops there ends
-        /// the task, so the budget covers both.
-        public static let defaultMaxTokens = 4_096
+        /// the task, so the budget covers both. The 0.8B snapshots reach it:
+        /// one turn spent 14,675 characters of reasoning and had to be
+        /// generated again without thinking.
+        public static let defaultMaxTokens = 8_192
 
         public var modelDirectory: URL
         public var maxTokens: Int

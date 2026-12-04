@@ -181,12 +181,13 @@ extension ModelRuntime {
                         tools: configuration.tools,
                         additionalContext: ["enable_thinking": configuration.thinking])
                 )
-                // Prepare the prompt alone to find where the assistant turn
-                // begins. The target is rendered by the same template as the
-                // prompt, so the prompt render is a prefix of the full render
-                // and its length is the position of the first target token.
-                // This repeats the capture work, which a template-aware turn
-                // measurement can recover if it becomes the bottleneck.
+                // The prompt alone marks where the assistant turn begins. The
+                // target is rendered by the same template, so the prompt
+                // render is a prefix of the full render and its length is the
+                // position of the first target token. Preparing it costs about
+                // a tenth of a step, measured on scripts/training-fixture.mjs,
+                // because the step is bound by the forward and backward pass
+                // rather than by the vision encoder.
                 let promptInput = try await context.processor.prepare(
                     input: UserInput(
                         chat: promptMessages,

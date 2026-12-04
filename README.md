@@ -128,9 +128,13 @@ prompt.
 
 `maxTokens` in `settings.json`, `--max-tokens` on the launch or the settings
 window's "Max tokens / turn" field sets what one turn may generate, thinking
-block included; absent means 4096. A turn that spends the budget inside its
+block included; absent means 8192. A turn that spends the budget inside its
 reason has nothing left for the call it was reasoning towards, and the run ends
-there.
+there. The 0.8B snapshots do reach it: a base 0.8B turn wrote 14,675 characters
+of reasoning, hit the limit and was generated again without thinking, which
+costs a second generation on top of the first. A turn that may generate 8192
+tokens takes up to about 110 s at the 4-bit snapshot's 77/s, so a task timeout
+has to cover two of them.
 
 Measured on run `20261129-142446-hello-786C86` (12 turns): `reused=true` on the
 turns whose window only grew, yet `cached=0` throughout, with `prompt` climbing
