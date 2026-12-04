@@ -148,6 +148,7 @@ final class AgentService {
             cellSize: CGFloat(settings.cellSizePoints)
         )
         captureService.updateViewport(viewport, grid: grid)
+        captureService.resetPointer()
         let prompt = BrowserPrompt.system(
             PromptContext(
                 viewportWidth: Int(viewport.width),

@@ -72,6 +72,15 @@ final class CaptureService: @unchecked Sendable {
         }
     }
 
+    /// Puts the pointer back on the middle cell. A task starts there, as the
+    /// first capture after launch does, because the pointer survives between
+    /// batches: a task that inherited the previous task's pointer would be
+    /// measured against the previous run's last click instead of the page.
+    func resetPointer() {
+        let grid = self.grid
+        pointer.move(to: Pointer.middle(of: grid), within: grid.origin)
+    }
+
     // MARK: - Capture points
 
     /// After a batch of actions. The caller has already applied the batch; one

@@ -64,8 +64,10 @@ directory.
 ## The pointer
 
 The agent has one pointer, and it is the body it moves around the page. It has
-a position in viewport points, it starts at the centre of the middle cell, it
-survives between batches, and every capture shows it as the cell that holds it:
+a position in viewport points, it starts at the centre of the middle cell and
+returns there at the start of every task so two runs of one task differ in the
+model and nothing else, it survives between batches, and every capture shows it
+as the cell that holds it:
 tinted and outlined, with a dot at the exact point inside it. Actions address
 the page two ways. The primary one names the cell — `{"type":"move","cell":"C3"}`
 then `{"type":"click"}`, or `{"type":"click","cell":"C4"}` — which the base
@@ -376,6 +378,16 @@ the rating-mean comparison: with `candidateEvaluationRuns` pairs averaging at
 least `candidateMargin` in the candidate's favour, and its own ratings at a
 success mean, it becomes the active adapter. Without pairs the rating means
 still decide, so a candidate evaluated the old way is not blocked.
+
+#### One run is one sample
+
+The pointer returns to the middle cell at the start of every task, so two runs
+of one task differ in the model and nothing else. They still differ: from that
+same start on `hello-hedy`, the 4B base read the row-3 name box correctly in
+`20261204-182324`, `20261204-182917` and `20261204-183450`, and built the whole
+form onto the pointer's own cell — name at K7, agreement at K8, submit at K9 —
+in `20261204-174949` and `20261204-174223`. One run per side is a coin toss. A
+comparison is three runs per side, the same task text on both, and a pass rate.
 
 ### Stop a session
 
