@@ -25,6 +25,8 @@ typedef struct {
 } ABILayer;
 
 typedef void (*ABINavigationFn)(void *context, const char *webview, const char *text);
+typedef bool (*ABINavigationRequestFn)(void *context, const char *webview,
+                                       const char *text);
 typedef void (*ABIWebviewFn)(void *context, const char *webview, const char *text);
 typedef void (*ABIFrameFn)(void *context, const char *webview);
 typedef float (*ABIScaleFn)(void *context);
@@ -45,7 +47,7 @@ typedef void (*ABILogFn)(void *context, int32_t level, const char *message);
 
 typedef struct {
     void *context;
-    ABINavigationFn navigation_requested;
+    ABINavigationRequestFn navigation_requested;
     ABINavigationFn navigation_completed;
     ABIWebviewFn new_webview;
     ABIFrameFn request_next_frame;

@@ -1,6 +1,14 @@
 #!/usr/bin/env node
 import { join } from "node:path";
-import { currentRun, parseArgs, readJSON, writeJSON } from "./lib.mjs";
+import {
+  currentRun,
+  parseArgs,
+  readJSON,
+  stableHash,
+  validateRunIdentity,
+  writeImmutableJSON,
+  writeJSON,
+} from "./lib.mjs";
 
 const parsed = parseArgs(process.argv.slice(2));
 const score = Number(parsed.positional[0]);
@@ -12,6 +20,17 @@ if (!Number.isFinite(score) || score < 0 || score > 100 || !justification) {
 const runMeta = await currentRun();
 if (!runMeta?.runDir) {
   console.error("No run to rate.");
+  process.exit(2);
+}
+let identity = null;
+try {
+  identity = await validateRunIdentity(runMeta.runDir);
+  if (!identity.trainingAllowed) {
+    console.error("Evaluation runs are trainer-isolated and cannot be manually rerated.");
+    process.exit(2);
+  }
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
   process.exit(2);
 }
 
@@ -32,11 +51,18 @@ if (verify?.requiredFailed && score >= 50) {
 }
 
 const rating = {
+  schemaVersion: 1,
+  ratingVersion: 1,
+  evaluatorKind: "manual",
   score,
   justification,
   success: score >= 50,
   ratedAt: new Date().toISOString(),
   run: runMeta.runDir,
+  runID: identity.runID,
+  identityHash: identity.identityHash,
+  cohort: identity.cohortID,
+  split: identity.split,
   checks: verify
     ? {
         verdict: verify.verdict,
@@ -46,7 +72,12 @@ const rating = {
       }
     : null,
 };
-await writeJSON(join(runMeta.runDir, "rating.json"), rating);
+const versionHash = stableHash(rating);
+await writeImmutableJSON(
+  join(runMeta.runDir, "rating-versions", `${versionHash.slice("sha256:".length)}.json`),
+  { ...rating, versionHash }
+);
+await writeJSON(join(runMeta.runDir, "rating.json"), { ...rating, versionHash });
 process.stdout.write(`rated ${score}/100: ${justification}\n`);
 if (!verify) {
   process.stdout.write("no verify.json for this run: the rating records the judgement alone\n");

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  buildRunIdentity,
   connectCDP,
   currentRun,
   dumpBrowserLog,
@@ -9,6 +10,7 @@ import {
   parseArgs,
   setCurrentRun,
   sleep,
+  writeImmutableJSON,
   writeJSON,
 } from "./lib.mjs";
 
@@ -52,13 +54,18 @@ client.onEvent("Agent.taskFinished", (params) => {
   finalReply = params.reply ?? "";
 });
 
-await client.send("Agent.startTask", {
+const started = await client.send("Agent.startTask", {
   task,
   siteLabel: runMeta.siteLabel ?? runMeta.name,
   seed: seed ?? null,
   url: runMeta.url,
   adapter: typeof adapter === "string" ? adapter : null,
 });
+if (started?.error) {
+  client.close();
+  console.error(started.error);
+  process.exit(1);
+}
 
 const deadline = Date.now() + timeoutSeconds * 1000;
 while (!finished && Date.now() < deadline) {
@@ -86,6 +93,7 @@ await mkdir(runDir, { recursive: true });
 const logText = browserLog.map((entry) => JSON.stringify(entry)).join("\n") + (browserLog.length ? "\n" : "");
 await writeFile(join(runDir, "app-log.jsonl"), logText);
 const record = {
+  schemaVersion: 1,
   name: runMeta.name,
   siteLabel: runMeta.siteLabel ?? runMeta.name,
   site: runMeta.site,
@@ -106,9 +114,27 @@ const record = {
   logPath: join(runDir, "app-log.jsonl"),
   adapter: state.adapter ?? "base",
 };
+let conversationRunID = null;
+try {
+  const conversation = JSON.parse(await readFile(join(runDir, "conversation.json"), "utf8"));
+  conversationRunID = conversation.id ?? null;
+} catch {
+  // Identity creation below reports an incomplete run with the missing file.
+}
+record.runID = conversationRunID;
+record.attemptID = runMeta.attemptID ?? null;
 await writeJSON(join(runDir, "record.json"), record);
 await writeJSON(join(environmentDir(runMeta.name), "last-run.json"), record);
-await setCurrentRun({ ...runMeta, runDir, recordPath: join(runDir, "record.json") });
+const completedMeta = { ...runMeta, runDir, recordPath: join(runDir, "record.json") };
+try {
+  const identity = await buildRunIdentity(completedMeta);
+  await writeImmutableJSON(join(runDir, "run-identity.json"), identity);
+} catch (error) {
+  client.close();
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+}
+await setCurrentRun(completedMeta);
 process.stdout.write(`\n${record.finalReply || "(no final reply)"}\n`);
 if (timedOut) {
   console.error(`Timed out after ${timeoutSeconds}s.`);

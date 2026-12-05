@@ -21,6 +21,9 @@ final class AgentService {
     private(set) var currentRun: URL?
     private(set) var lastError: String?
     private var trainer: Trainer?
+    private var hasAuthorizedCDPClient = false
+    private let cdpToken = ProcessInfo.processInfo.environment["AGENT_BROWSER_CDP_TOKEN"]
+        ?? UUID().uuidString
 
     var onCapture: ((Capture) -> Void)?
     var onEntry: ((DebugEntry) -> Void)?
@@ -35,24 +38,46 @@ final class AgentService {
             try AppPaths.prepare()
         } catch {
             lastError = "Could not create the data directory: \(error.localizedDescription)"
+            AgentLog.write("startup data directory failure: \(error.localizedDescription)")
+        }
+        if let loadError = settingsStore.loadError {
+            lastError = loadError.localizedDescription
+            AgentLog.write("startup configuration failure: \(loadError.localizedDescription)")
         }
     }
 
     var settings: AgentSettings {
         get { settingsStore.settings }
         set {
-            settingsStore.settings = newValue
-            settingsStore.save()
-            settingsBox.settings = newValue
-            if newValue.trainingEnabled, runtime != nil {
-                startTrainer()
+            do {
+                try settingsStore.save(newValue)
+                settingsBox.settings = newValue
+                lastError = nil
+                if newValue.trainingEnabled, runtime != nil {
+                    startTrainer()
+                }
+                onSettingsChanged?()
+            } catch {
+                lastError = error.localizedDescription
+                AgentLog.write(error.localizedDescription)
+                onStatus?(.stopped, error.localizedDescription)
             }
-            onSettingsChanged?()
         }
     }
 
     func start() async {
+        if let parseError = LaunchOptions.shared.parseError {
+            lastError = parseError
+            AgentLog.write("startup configuration failure: \(parseError)")
+            onStatus?(.stopped, parseError)
+            return
+        }
+        guard lastError == nil else {
+            onStatus?(.stopped, lastError ?? "Startup configuration failed.")
+            return
+        }
         do {
+            try configureLaunchEnvironment()
             ModelRuntime.configureMemory()
             if LaunchOptions.shared.training, !settings.trainingEnabled {
                 settings.trainingEnabled = true
@@ -62,9 +87,15 @@ final class AgentService {
             if settings.adapterID == nil, let active = adapterStore.activeID {
                 settings.adapterID = active
             }
+            try ModelRuntime.validateAdapterEnvironment(
+                adapterID: settings.adapterID,
+                modelDirectory: model,
+                trainingEnabled: settings.trainingEnabled
+            )
             let viewport = CGSize(width: 1280, height: 720)
             let scale = NSScreen.main?.backingScaleFactor ?? 2
             let grid = GridDescriptor.make(viewport: viewport, cellSize: CGFloat(settings.cellSizePoints))
+            try publishCDPMetadata()
             let bridge = try EngineBridge(
                 extensionsDirectory: extensions,
                 cdpPort: LaunchOptions.shared.cdpPort ?? 0,
@@ -100,9 +131,7 @@ final class AgentService {
                     try await modelRuntime.prepare()
                     await MainActor.run {
                         self?.lastError = nil
-                        if LaunchOptions.shared.training || (self?.settings.trainingEnabled ?? false) {
-                            self?.startTrainer()
-                        }
+                        self?.startTrainer()
                         self?.resumeLastRunningTask()
                     }
                 } catch {
@@ -113,6 +142,7 @@ final class AgentService {
                 }
             }
         } catch {
+            removeCDPMetadata()
             lastError = error.localizedDescription
             AgentLog.write("startup failed: \(error.localizedDescription)")
         }
@@ -132,6 +162,9 @@ final class AgentService {
         guard let engine, let captureService, let runtime else {
             return ["error": lastError ?? "The engine is not ready."]
         }
+        if let lastError {
+            return ["error": lastError]
+        }
         // A pinned adapter is how a task is run twice, once per adapter, so two
         // runs of it can be compared. An id with no manifest is a typo, not a
         // request to fall back to the assignment.
@@ -140,7 +173,25 @@ final class AgentService {
         }
         currentLoop?.stop(notify: false)
         let label = siteLabel ?? "manual"
-        let run = AppPaths.newRunDirectory(label: label)
+        let requestedURL = url ?? engine.url
+        let navigationScope: BrowserNavigationScope
+        do {
+            navigationScope = try BrowserNavigationScope(
+                startURL: requestedURL,
+                allowedOrigins: BrowserNavigationScope.configuredOrigins()
+            )
+        } catch {
+            AgentLog.write(
+                "task start rejected operation=navigation-policy url=\(requestedURL): \(error.localizedDescription)"
+            )
+            return ["error": error.localizedDescription]
+        }
+        let run: URL
+        do {
+            run = try AppPaths.newRunDirectory(label: label)
+        } catch {
+            return ["error": error.localizedDescription]
+        }
         currentRun = run
         let viewport = engine.viewport
         let grid = GridDescriptor.make(
@@ -180,9 +231,21 @@ final class AgentService {
             grid: grid,
             viewport: viewport
         )
+        record.adapterExplicit = teacher || adapter != nil
         record.lastURL = url ?? engine.url
+        record.taskStartedAt = Date()
+        record.navigationScope = navigationScope
         record.messages.append(StoredMessage(role: "user", content: task, step: 0))
         let conversation = ConversationStore(directory: run, record: record)
+        do {
+            try conversation.initialize()
+        } catch {
+            AgentLog.write(
+                "task start rejected operation=conversation-init path=\(run.path): \(error.localizedDescription)"
+            )
+            return ["error": error.localizedDescription]
+        }
+        engine.setNavigationScope(navigationScope)
         let loop = AgentLoop(
             conversation: conversation,
             runtime: runtime,
@@ -230,25 +293,37 @@ final class AgentService {
                 self?.onStatus?(status, reply)
                 if status == .finished || status == .stopped {
                     self?.activity.isRunning = false
-                    self?.engine?.emitCDPEvent(
-                        method: "Agent.taskFinished",
-                        params: ["status": status.rawValue, "reply": reply]
-                    )
+                    self?.engine?.setNavigationScope(nil)
+                    if self?.hasAuthorizedCDPClient == true {
+                        self?.engine?.emitCDPEvent(
+                            method: "Agent.taskFinished",
+                            params: ["status": status.rawValue, "reply": reply]
+                        )
+                    }
                 }
             }
         }
     }
 
     /// Pick up a task whose conversation says it was running when the app
-    /// stopped. A tool call that was in flight gets an interrupted result so
-    /// the model asks for a capture and every action runs once.
+    /// stopped. A tool call in flight is reconciled from its persisted batch
+    /// receipts and is never replayed automatically.
     private func resumeLastRunningTask() {
         guard currentLoop == nil, let engine, let captureService, let runtime else { return }
-        let runs = (try? FileManager.default.contentsOfDirectory(
-            at: AppPaths.trajectories,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ))?.sorted { $0.lastPathComponent > $1.lastPathComponent } ?? []
+        let runs: [URL]
+        do {
+            runs = try FileManager.default.contentsOfDirectory(
+                at: AppPaths.trajectories,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+            ).sorted { $0.lastPathComponent > $1.lastPathComponent }
+        } catch {
+            lastError =
+                "Could not inspect saved runs at \(AppPaths.trajectories.path): \(error.localizedDescription)"
+            AgentLog.write(lastError ?? "resume scan failed")
+            onStatus?(.stopped, lastError ?? "resume scan failed")
+            return
+        }
         for run in runs {
             guard let (store, record) = ConversationStore.load(from: run),
                   record.status == .running
@@ -261,27 +336,65 @@ final class AgentService {
                 let hasResults = repaired.messages[(lastAssistant + 1)...].contains { $0.role == "tool" }
                 if !hasResults {
                     for call in calls {
+                        let batch = repaired.actionBatches.last(where: {
+                            $0.step == repaired.messages[lastAssistant].step
+                                && $0.toolCallID == call.id
+                        })
+                        let receipts =
+                            batch?.receipts.map {
+                                "\($0.index):\($0.summary)=\($0.status.rawValue)"
+                            }.joined(separator: ", ")
+                            ?? "no action receipts"
+                        let unknown =
+                            batch?.receipts.contains {
+                                $0.status == .delivering
+                            } ?? true
+                        let recovery =
+                            unknown
+                            ? "At least one action delivery is unknown; it was not retried."
+                            : "Delivered actions were not replayed."
                         repaired.messages.append(
                             StoredMessage(
                                 role: "tool",
-                                content: "The tool call was interrupted; its effect may or may not have happened. Request a capture to see where the page stands.",
+                                content: "The tool call was interrupted. Receipts: \(receipts). \(recovery) Inspect a fresh capture before acting again.",
                                 toolCallID: call.id,
                                 toolName: call.name,
                                 step: repaired.messages[lastAssistant].step
                             )
                         )
                     }
+                    repaired.actionBatches = repaired.actionBatches.map { batch in
+                        var batch = batch
+                        if batch.step == repaired.messages[lastAssistant].step {
+                            batch.phase = .recoveryRequired
+                            batch.recoveryReason =
+                                "process stopped before the tool result was persisted"
+                        }
+                        return batch
+                    }
                     store.update { $0.messages = repaired.messages }
+                    store.update { $0.actionBatches = repaired.actionBatches }
                 }
             }
             captureService.updateViewport(repaired.viewport, grid: repaired.grid)
+            engine.setNavigationScope(repaired.navigationScope)
+            if let lastStep = repaired.steps.last,
+               let pointerX = lastStep.pointerX,
+               let pointerY = lastStep.pointerY
+            {
+                captureService.pointer.move(
+                    to: CGPoint(x: pointerX, y: pointerY),
+                    within: repaired.grid.origin
+                )
+            }
             let loop = AgentLoop(
                 conversation: store,
                 runtime: runtime,
                 engine: engine,
                 captureService: captureService,
                 settings: settings,
-                entries: entries
+                entries: entries,
+                teacher: record.teacher
             )
             configure(loop)
             currentLoop = loop
@@ -353,8 +466,14 @@ final class AgentService {
             "task": record?.task ?? "",
             "siteLabel": record?.siteLabel ?? "",
             "seed": record?.seed ?? "",
-            "adapter": record?.adapterID ?? settings.adapterID ?? "base",
+            "adapter": record.map {
+                $0.selectedAdapter(configured: settings.adapterID) ?? "base"
+            } ?? settings.adapterID ?? "base",
             "teacher": record?.teacher ?? false,
+            "sessionFingerprint": record?.sessionFingerprint ?? "",
+            "turnLimit": settings.maxTaskTurns,
+            "actionCount": record?.actionCount ?? 0,
+            "actionLimit": settings.maxTaskActions,
         ]
     }
 
@@ -367,6 +486,9 @@ final class AgentService {
         engine = nil
         captureService = nil
         runtime = nil
+        engine?.setNavigationScope(nil)
+        hasAuthorizedCDPClient = false
+        removeCDPMetadata()
         EngineBridge.shutdown()
     }
 
@@ -411,6 +533,9 @@ final class AgentService {
     @MainActor
     private func handleCDPOnMain(method: String, params: String) -> String {
         let object = JSON.object(params)
+        guard authorizeCDP(object) else {
+            return JSON.string(["error": "CDP authentication failed"])
+        }
         switch method {
         case "Agent.startTask":
             let task = object["task"] as? String ?? ""
@@ -452,6 +577,7 @@ final class AgentService {
     }
 
     private func emitStep(_ entry: DebugEntry) {
+        guard hasAuthorizedCDPClient else { return }
         guard entry.kind == .toolCall || entry.kind == .toolResult
             || entry.kind == .capture || entry.kind == .personMessage
             || entry.kind == .output || entry.kind == .thinking
@@ -469,6 +595,71 @@ final class AgentService {
     }
 
     // MARK: - Paths
+
+    private func configureLaunchEnvironment() throws {
+        let dataDirectory = LaunchOptions.shared.dataDirectory
+        if dataDirectory?.isEmpty == true {
+            throw ConfigurationError.value("--data-dir", "cannot be empty")
+        }
+        let expanded =
+            dataDirectory.map { NSString(string: $0).expandingTildeInPath }
+            ?? AppPaths.root.standardizedFileURL.path
+        setenv("AGENT_BROWSER_DATA_DIR", expanded, 1)
+        setenv(
+            "AGENT_BROWSER_CDP_FULL_ACCESS",
+            LaunchOptions.shared.cdpFullAccess ? "1" : "0",
+            1
+        )
+        setenv("AGENT_BROWSER_CDP_TOKEN", cdpToken, 1)
+        if LaunchOptions.shared.unfusedGDN {
+            setenv("MLX_QWEN_FOUR_GDN", "0", 1)
+        }
+    }
+
+    private func publishCDPMetadata() throws {
+        guard let port = LaunchOptions.shared.cdpPort, port > 0 else {
+            removeCDPMetadata()
+            return
+        }
+        let metadata: [String: Any] = [
+            "port": Int(port),
+            "token": cdpToken,
+            "fullAccess": LaunchOptions.shared.cdpFullAccess,
+            "unfusedGDN": LaunchOptions.shared.unfusedGDN,
+        ]
+        let data = try JSONSerialization.data(
+            withJSONObject: metadata,
+            options: [.prettyPrinted, .sortedKeys]
+        )
+        try FS.atomicWrite(data, to: AppPaths.cdpMetadataFile)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o600],
+            ofItemAtPath: AppPaths.cdpMetadataFile.path
+        )
+    }
+
+    private func removeCDPMetadata() {
+        do {
+            if FileManager.default.fileExists(atPath: AppPaths.cdpMetadataFile.path) {
+                try FileManager.default.removeItem(at: AppPaths.cdpMetadataFile)
+            }
+        } catch {
+            AgentLog.write(
+                "CDP metadata cleanup failed path=\(AppPaths.cdpMetadataFile.path): \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private func authorizeCDP(_ params: [String: Any]) -> Bool {
+        let submitted = params["authToken"] as? String
+        let authorized = submitted == cdpToken
+        if !authorized {
+            AgentLog.write("CDP Agent method rejected: invalid or missing authentication token")
+        } else {
+            hasAuthorizedCDPClient = true
+        }
+        return authorized
+    }
 
     private func resolveModelDirectory() throws -> URL {
         if let path = LaunchOptions.shared.modelDirectory, !path.isEmpty {
@@ -510,9 +701,9 @@ final class AgentService {
         let candidates = [
             Bundle.main.resourceURL?.appendingPathComponent("engine"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("../formal-web/target/debug"),
+                .appendingPathComponent("formal-web/target/debug"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("../formal-web/target/release"),
+                .appendingPathComponent("formal-web/target/release"),
         ].compactMap { $0 }
         for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
             return candidate
@@ -528,13 +719,23 @@ final class AgentService {
 
 final class SettingsStore {
     var settings: AgentSettings
+    var loadError: Error?
 
     init() {
-        settings = AgentSettings.load()
+        do {
+            settings = try AgentSettings.load()
+            loadError = nil
+        } catch {
+            settings = .defaults
+            loadError = error
+        }
     }
 
-    func save() {
-        settings.save()
+    func save(_ value: AgentSettings) throws {
+        try value.validate()
+        try value.save()
+        settings = value
+        loadError = nil
     }
 }
 
@@ -549,6 +750,11 @@ struct LaunchOptions {
     var dataDirectory: String?
     var modelDirectory: String?
     var maxTokens: Int?
+    var cdpFullAccess =
+        ProcessInfo.processInfo.environment["AGENT_BROWSER_CDP_FULL_ACCESS"] == "1"
+    var unfusedGDN =
+        ProcessInfo.processInfo.environment["MLX_QWEN_FOUR_GDN"] == "0"
+    var parseError: String?
 
     static let shared: LaunchOptions = {
         var options = LaunchOptions()
@@ -556,17 +762,46 @@ struct LaunchOptions {
         while let argument = arguments.popFirst() {
             switch argument {
             case "--cdp-port":
-                options.cdpPort = arguments.popFirst().flatMap { UInt16($0) }
+                guard let value = arguments.popFirst() else {
+                    options.parseError = "--cdp-port requires a value."
+                    continue
+                }
+                guard let port = UInt16(value) else {
+                    options.parseError = "--cdp-port requires an integer from 0 to 65535."
+                    continue
+                }
+                options.cdpPort = port
             case "--training":
                 options.training = true
+            case "--cdp-full-access":
+                options.cdpFullAccess = true
+            case "--unfused-gdn":
+                options.unfusedGDN = true
             case "--url":
                 options.startupURL = arguments.popFirst()
+                if options.startupURL?.isEmpty != false {
+                    options.parseError = "--url requires a value."
+                }
             case "--data-dir":
                 options.dataDirectory = arguments.popFirst()
+                if options.dataDirectory?.isEmpty != false {
+                    options.parseError = "--data-dir requires a value."
+                }
             case "--model":
                 options.modelDirectory = arguments.popFirst()
+                if options.modelDirectory?.isEmpty != false {
+                    options.parseError = "--model requires a value."
+                }
             case "--max-tokens":
-                options.maxTokens = arguments.popFirst().flatMap { Int($0) }
+                guard let value = arguments.popFirst() else {
+                    options.parseError = "--max-tokens requires a value."
+                    continue
+                }
+                guard let maximum = Int(value), maximum > 0 else {
+                    options.parseError = "--max-tokens requires a positive integer."
+                    continue
+                }
+                options.maxTokens = maximum
             default:
                 break
             }

@@ -75,21 +75,31 @@ enum BrowserPrompt {
           first call is a batch of actions, not a description of the page.
           Keep reasoning short: the task is a browser action, not an essay.
         - Call capture with a region of cells to see it at higher resolution with a
-          finer grid whose labels are local to the region. Click on the refined
-          capture by naming a cell of its finer grid. Ask for several frames to
+          finer grid. The capture caption states the active action-grid origin,
+          viewport transform and confidence. A cell in a regional capture maps
+          through that capture's descriptor, not through the original viewport
+          descriptor. The next act must use the regional descriptor named by the
+          capture; the full capture returned after that batch restores the
+          viewport descriptor. Never infer that equal-looking cell labels in
+          different descriptors name the same point. Ask for several frames to
           watch an animation or a short-lived message.
         - Use wait for slow pages. A wait with ms pauses for that long. A wait with
           until set to "change" and max_ms returns a capture as soon as the page
           visibly changes, or when max_ms has passed.
 
         How results arrive
-        - The result of act lists each action with its outcome, then where the
-          pointer ended up, in points, then what has focus: for example
-          "pointer at (672, 390)" and "focus input#name value \"\"".
-        - Read those two lines before you decide anything. An action that was
+        - The result of act starts with the authoritative action-grid descriptor.
+          It then lists each action with a structured status: planned, rejected,
+          not-delivered, delivered, observed, settled, timed-out or cancelled.
+          Rejected, not-delivered and cancelled are terminal failures for that
+          batch; do not treat them as ordinary misses.
+        - Read the pointer and observation lines before you decide anything. An
+          action that was
           delivered to nothing, a field whose focus stayed none, an empty value
           after typing: each one means the batch did not do what you meant, and
           the next batch corrects it.
+        - Focus is reported as current, last observed or unknown. Last-observed
+          focus and a low-confidence capture are evidence, not proof.
         - A text field reports the value it holds; a checkbox reports
           "checked true" or "checked false". Those are the page's own answers,
           and the capture shows the same state.
@@ -98,8 +108,11 @@ enum BrowserPrompt {
           "focus none" or "focus html" still means the press landed: do not
           press the same button again. Read the capture for the page's own
           answer, such as a confirmation line.
-        - The tab reports "settled" once the page has finished loading and
-          animating, or "still active" together with the capture after a deadline.
+        - The tab reports the settling evidence and age. "Engine quiescence" and
+          "visible change" have high confidence; "fixed wait", "no composition"
+          and "settle deadline" do not prove that a delayed script finished.
+        - A task has hard turn, action, elapsed-time and repeated-state budgets.
+          Stop when the harness reports a budget instead of issuing another call.
 
         Your notes
         - Every act call has a note. Write what you observed on the page, what you
@@ -217,7 +230,7 @@ enum BrowserPrompt {
                         "region": [
                             "type": "string",
                             "description":
-                                "A cell or rectangle of cells, for example H4 or A1:D6. The returned grid is local to the region.",
+                                "A cell or rectangle of cells in the active action grid, for example H4 or A1:D6. The returned caption declares the transformed regional action grid.",
                         ] as [String: any Sendable],
                         "frames": [
                             "type": "integer",

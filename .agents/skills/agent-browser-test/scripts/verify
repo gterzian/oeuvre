@@ -8,6 +8,7 @@ import {
   environmentDir,
   parseArgs,
   setCurrentRun,
+  validateRunIdentity,
   writeJSON,
 } from "./lib.mjs";
 
@@ -17,10 +18,32 @@ if (!name) {
   console.error("Usage: scripts/verify <name>");
   process.exit(2);
 }
-const runMeta = await currentRun();
-if (!runMeta?.runDir) {
+const current = await currentRun();
+if (!current?.runDir) {
   console.error("No completed run. Run scripts/launch and scripts/prompt first.");
   process.exit(2);
+}
+const runMeta = { ...current };
+const requestedRun = parsed.options.get("run");
+if (typeof requestedRun === "string") {
+  runMeta.runDir = requestedRun;
+  runMeta.recordPath = join(requestedRun, "record.json");
+}
+if (runMeta.name !== name) {
+  console.error(`Current run belongs to ${runMeta.name}, not ${name}.`);
+  process.exit(2);
+}
+let identity = null;
+try {
+  identity = await validateRunIdentity(runMeta.runDir, {
+    attemptID: runMeta.attemptID,
+    name,
+  });
+} catch (error) {
+  if (parsed.options.get("strict")) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(2);
+  }
 }
 const record = JSON.parse(await readFile(join(runMeta.runDir, "record.json"), "utf8"));
 let conversation = null;
@@ -215,9 +238,13 @@ function reviewSteps(record, conversation) {
   }
   const landed = steps.filter((step) => step.landed).length;
   return {
+    schemaVersion: 1,
+    reviewVersion: 1,
     reviewedAt: new Date().toISOString(),
+    runID: record.runID ?? conversation?.id ?? null,
+    identityHash: identity?.identityHash ?? null,
     task: record.task ?? "",
-    adapter: record.adapterID ?? "base",
+    adapter: record.adapter ?? record.adapterID ?? "base",
     steps,
     summary: { reviewed: steps.length, landed, retry: steps.length - landed },
   };
@@ -247,7 +274,13 @@ const missed = pointerEvents.filter((entry) => !entry.target);
 const pointerMissShare = pointerEvents.length ? missed.length / pointerEvents.length : 0;
 
 const report = {
+  schemaVersion: 1,
+  verifierVersion: 1,
   name,
+  runID: record.runID ?? conversation?.id ?? null,
+  attemptID: identity?.attemptID ?? runMeta.attemptID ?? null,
+  identityHash: identity?.identityHash ?? null,
+  cohortID: identity?.cohortID ?? null,
   verdict,
   score,
   threshold,
@@ -256,6 +289,7 @@ const report = {
   turnCount: record.turnCount ?? 0,
   timedOut: Boolean(record.timedOut),
   pointerMissShare,
+  verifiedAt: new Date().toISOString(),
   checks: results,
   record,
 };

@@ -24,7 +24,16 @@
 import { execFileSync } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { currentRun, parseArgs, readJSON } from "../../agent-browser-test/scripts/lib.mjs";
+import {
+  currentRun,
+  fileHash,
+  parseArgs,
+  readJSON,
+  stableHash,
+  validatePairBinding,
+  validateRunIdentity,
+  writeImmutableJSON,
+} from "../../agent-browser-test/scripts/lib.mjs";
 
 /// Bumped when a prompt changes, so a rating can be read against the
 /// instruction it was made from.
@@ -91,7 +100,14 @@ async function firstAndLastCaptures(runDirectory) {
       throw new Error(`Missing capture ${path}`);
     }
   }
-  return { initial, final, task: record.task ?? "", adapter: record.adapterID ?? "base" };
+  const identity = await validateRunIdentity(runDirectory);
+  return {
+    initial,
+    final,
+    task: record.task ?? "",
+    adapter: record.adapterID ?? "base",
+    identity,
+  };
 }
 
 function stageFrame(source, destination, dimension) {
@@ -134,6 +150,23 @@ try {
     await mkdir(out, { recursive: true });
     stageFrame(a.initial, join(out, "frame-initial.png"), dimension);
     stageFrame(a.final, join(out, "frame-final.png"), dimension);
+    const frames = {
+      initial: join(out, "frame-initial.png"),
+      final: join(out, "frame-final.png"),
+    };
+    const frameHashes = {
+      initial: await fileHash(frames.initial),
+      final: await fileHash(frames.final),
+    };
+    const stagingBody = {
+      mode: "score",
+      run: runDirectory,
+      identityHash: a.identity.identityHash,
+      task: a.task,
+      promptVersion,
+      dimension,
+      frameHashes,
+    };
     await writeFile(join(out, "prompt.md"), scorePrompt(a.task));
     await writeFile(
       join(out, "task.json"),
@@ -141,10 +174,13 @@ try {
         {
           mode: "score",
           run: runDirectory,
+          identity: a.identity,
           task: a.task,
           promptVersion,
           dimension,
-          frames: { initial: join(out, "frame-initial.png"), final: join(out, "frame-final.png") },
+          frames,
+          frameHashes,
+          stagingHash: stableHash(stagingBody),
           rater: { provider, model },
           stagedAt: new Date().toISOString(),
         },
@@ -169,6 +205,13 @@ try {
   }
 
   const b = await firstAndLastCaptures(compareDirectory);
+  let pairHash;
+  try {
+    pairHash = validatePairBinding(a.identity, b.identity);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(2);
+  }
   if (a.task !== b.task) {
     console.error(
       `The runs have different tasks, so a comparison would compare tasks.\n  A: ${a.task}\n  B: ${b.task}`
@@ -178,10 +221,57 @@ try {
 
   const out = join(runDirectory, "frame-comparison");
   await mkdir(out, { recursive: true });
+  const evaluationCohort = {
+    schemaVersion: 1,
+    cohortID: a.identity.cohortID,
+    split: "test",
+    trainingAllowed: false,
+    task: a.task,
+    taskHash: a.identity.taskHash,
+    environmentHash: a.identity.environmentHash,
+    runs: [a.identity, b.identity].map((identity) => ({
+      runID: identity.runID,
+      run: identity.runDir,
+      recordHash: identity.recordHash,
+      conversationHash: identity.conversationHash,
+      identityHash: identity.identityHash,
+      adapter: identity.adapter,
+      adapterHash: identity.adapterHash,
+      taskHash: identity.taskHash,
+      environmentHash: identity.environmentHash,
+    })),
+    pairHash,
+    createdAt: new Date().toISOString(),
+  };
+  const cohortHash = stableHash(evaluationCohort);
+  const cohort = { ...evaluationCohort, cohortHash };
+  await writeImmutableJSON(join(out, "evaluation-cohort.json"), cohort);
   stageFrame(a.initial, join(out, "A-initial.png"), dimension);
   stageFrame(a.final, join(out, "A-final.png"), dimension);
   stageFrame(b.initial, join(out, "B-initial.png"), dimension);
   stageFrame(b.final, join(out, "B-final.png"), dimension);
+  const frames = {
+    aInitial: join(out, "A-initial.png"),
+    aFinal: join(out, "A-final.png"),
+    bInitial: join(out, "B-initial.png"),
+    bFinal: join(out, "B-final.png"),
+  };
+  const frameHashes = {
+    aInitial: await fileHash(frames.aInitial),
+    aFinal: await fileHash(frames.aFinal),
+    bInitial: await fileHash(frames.bInitial),
+    bFinal: await fileHash(frames.bFinal),
+  };
+  const stagingBody = {
+    mode: "comparison",
+    task: a.task,
+    promptVersion: comparisonPromptVersion,
+    dimension,
+    cohortHash,
+    aIdentityHash: a.identity.identityHash,
+    bIdentityHash: b.identity.identityHash,
+    frameHashes,
+  };
   await writeFile(join(out, "prompt.md"), comparisonPrompt(a.task));
   await writeFile(
     join(out, "task.json"),
@@ -191,14 +281,36 @@ try {
         task: a.task,
         promptVersion: comparisonPromptVersion,
         dimension,
-        a: { run: runDirectory, adapter: a.adapter },
-        b: { run: compareDirectory, adapter: b.adapter },
-        frames: {
-          aInitial: join(out, "A-initial.png"),
-          aFinal: join(out, "A-final.png"),
-          bInitial: join(out, "B-initial.png"),
-          bFinal: join(out, "B-final.png"),
+        a: {
+          run: runDirectory,
+          adapter: a.adapter,
+          runID: a.identity.runID,
+          recordHash: a.identity.recordHash,
+          conversationHash: a.identity.conversationHash,
+          identityHash: a.identity.identityHash,
+          taskHash: a.identity.taskHash,
+          environmentHash: a.identity.environmentHash,
+          adapterHash: a.identity.adapterHash,
         },
+        b: {
+          run: compareDirectory,
+          adapter: b.adapter,
+          runID: b.identity.runID,
+          recordHash: b.identity.recordHash,
+          conversationHash: b.identity.conversationHash,
+          identityHash: b.identity.identityHash,
+          taskHash: b.identity.taskHash,
+          environmentHash: b.identity.environmentHash,
+          adapterHash: b.identity.adapterHash,
+        },
+        cohort: {
+          id: cohort.cohortID,
+          hash: cohortHash,
+          path: join(out, "evaluation-cohort.json"),
+        },
+        frames,
+        frameHashes,
+        stagingHash: stableHash(stagingBody),
         rater: { provider, model },
         stagedAt: new Date().toISOString(),
       },

@@ -14,6 +14,44 @@ final class LockedSettings: @unchecked Sendable {
     }
 }
 
+private enum TrainingDataError: Error, LocalizedError {
+    case datasetHashMismatch
+    case exampleHashMismatch
+    case immutableImageConflict(path: String)
+    case invalidTarget
+    case missingImage(path: String)
+    case noEligibleTargets
+    case incompleteStepReviews(missing: [Int])
+    case invalidRunEvidence(String)
+    case sourceImageChanged(path: String)
+    case checkpointExportMismatch
+
+    var errorDescription: String? {
+        switch self {
+        case .datasetHashMismatch:
+            "The frozen dataset hash no longer matches its ordered examples."
+        case .exampleHashMismatch:
+            "A frozen example no longer matches its canonical full-content hash."
+        case .immutableImageConflict(let path):
+            "The frozen image at \(path) conflicts with an existing image hash."
+        case .invalidTarget:
+            "The example has no usable assistant tool-call target."
+        case .missingImage(let path):
+            "The example references a missing capture at \(path)."
+        case .noEligibleTargets:
+            "The run has no assistant turns admitted by its step review."
+        case .incompleteStepReviews(let missing):
+            "The run has no explicit step review for assistant turns \(missing.map(String.init).joined(separator: ", "))."
+        case .invalidRunEvidence(let reason):
+            "The run's verification evidence is invalid: \(reason)"
+        case .sourceImageChanged(let path):
+            "The source capture changed during immutable extraction at \(path)."
+        case .checkpointExportMismatch:
+            "The serving LoRA weights and resumable checkpoint do not hold the same completed step."
+        }
+    }
+}
+
 final class TaskActivity: @unchecked Sendable {
     private let lock = NSLock()
     private var running = false
@@ -52,6 +90,9 @@ struct TrainerUpdate: Sendable {
 /// checkpoints as it goes, and leaves its last checkpoint as a candidate
 /// adapter. The trainer yields at the next step boundary when a task starts.
 final class Trainer: @unchecked Sendable {
+    private static let eligibilityVersion = "training-eligibility-v2"
+    private static let extractionVersion = "training-extraction-v2"
+
     private let runtime: ModelRuntime
     private let adapterStore: AdapterStore
     private let settings: LockedSettings
@@ -135,6 +176,22 @@ final class Trainer: @unchecked Sendable {
     private func loop() async {
         while !Task.isCancelled {
             let settings = self.settings.settings
+            if evaluationIsolationIsActive() {
+                set(
+                    state: "off",
+                    message: "Trainer is disabled by an immutable evaluation isolation marker."
+                )
+                try? await Task.sleep(for: .seconds(30))
+                continue
+            }
+            if settings.trainingEnabled, settings.trainingBatchSize != 1 {
+                set(
+                    state: "off",
+                    message: "Training batch size \(settings.trainingBatchSize) is unsupported; only batch size 1 is implemented."
+                )
+                try? await Task.sleep(for: .seconds(30))
+                continue
+            }
             collectComparisons(settings)
             if !settings.trainingEnabled {
                 set(state: "off", message: "Trainer is off in settings.")
@@ -158,6 +215,15 @@ final class Trainer: @unchecked Sendable {
                 await runSession(resumed, settings: settings)
                 continue
             }
+            if let candidate = adapterStore.candidateID {
+                set(
+                    state: "waiting",
+                    adapter: candidate,
+                    message: "Candidate \(candidate) is awaiting isolated paired evaluation."
+                )
+                try? await Task.sleep(for: .seconds(10))
+                continue
+            }
             let collected = collectExamples(settings)
             if collected.examples.count < settings.trainingSessionExamples {
                 set(
@@ -178,25 +244,120 @@ final class Trainer: @unchecked Sendable {
         var directory: URL
         var manifest: AdapterManifest
         var examples: [TrainingExample]
-        var runs: [URL]
+        var dataset: SessionDataset
         var passes: Int
         var checkpointEvery: Int
         var initialStep: Int
+        var randomSeed: UInt64
+        var learningRate: Float
     }
 
     private struct CollectedExamples {
-        var examples: [TrainingExample] = []
-        var runs: [URL] = []
+        var entries: [ExtractedExample] = []
+
+        var examples: [TrainingExample] { entries.map(\.example) }
     }
 
-    /// What a session needs to be resumed after a crash: the runs its examples
-    /// came from, in collection order, and the shape of the session.
+    private struct ExtractedExample {
+        var example: TrainingExample
+        var dataset: DatasetExample
+    }
+
+    private struct CanonicalExampleContent {
+        var hash: String
+        var imageHashes: [String: String]
+    }
+
+    private struct DatasetExample: Codable {
+        var ordinal: Int
+        var contentHash: String
+        var admissionID: String
+        var admissionHash: String
+        var sourcePath: String
+        var sourceRunID: String
+        var sourceVersionHash: String
+        var ratingHash: String
+        var reviewHash: String
+        var verificationHash: String
+        var identityHash: String
+        var attemptID: String
+        var ratingScore: Double
+        var reviewDecision: Bool
+        var verifierVersion: Int
+        var ratingVersion: Int
+        var reviewVersion: Int
+        var eligibilityVersion: String
+        var extractionVersion: String
+        var cohort: String
+        var split: String
+        var originalMessageIndex: Int
+        var turn: Int
+        var recentCaptures: Int
+        var imageHashes: [String: String]
+        var record: ConversationRecord
+    }
+
+    private struct SessionDataset: Codable {
+        var schemaVersion: Int = 1
+        var hash: String
+        var examples: [DatasetExample]
+        var cohortCounts: [String: Int]
+    }
+
+    /// The session record points only at the frozen dataset beside the
+    /// checkpoint. Source trajectories may be deleted or rerated later
+    /// without changing resume order or content.
     private struct SessionRecord: Codable {
-        var runs: [String]
+        var datasetHash: String
         var exampleCount: Int
         var passes: Int
         var checkpointEvery: Int
         var recentCaptures: Int
+        var randomSeed: UInt64
+        var learningRate: Float
+    }
+
+    private struct ExperienceTransition: Codable {
+        var state: String
+        var at: Date
+    }
+
+    private struct ExperienceRecord: Codable {
+        var id: String
+        var sourcePath: String
+        var runID: String
+        var sourceVersionHash: String
+        var ratingHash: String
+        var reviewHash: String
+        var verificationHash: String?
+        var identityHash: String?
+        var attemptID: String?
+        var state: String
+        var reason: String?
+        var exampleHashes: [String]
+        var transitions: [ExperienceTransition]
+    }
+
+    private struct ExperienceLedger: Codable {
+        var schemaVersion: Int = 2
+        var legacyPaths: [String] = []
+        var records: [String: ExperienceRecord] = [:]
+    }
+
+    private struct RunAdmission: Codable {
+        var id: String
+        var sourcePath: String
+        var runID: String
+        var sourceVersionHash: String
+        var ratingHash: String
+        var reviewHash: String
+        var verificationHash: String
+        var identityHash: String
+        var attemptID: String
+        var verifierVersion: Int
+        var ratingVersion: Int
+        var reviewVersion: Int
+        var eligibilityVersion: String
     }
 
     private func newSession(_ collected: CollectedExamples, settings: AgentSettings) -> TrainingSession {
@@ -205,16 +366,30 @@ final class Trainer: @unchecked Sendable {
         let directory = AppPaths.adapters.appendingPathComponent(id, isDirectory: true)
         let passes = max(1, settings.trainingPasses)
         let learningRate = settings.trainingLearningRate ?? 1e-5
+        let datasetHash = TrainingDigest.dataset(collected.examples.map(\.contentHash))
+        var cohortCounts = [
+            "teacher": 0,
+            "development": 0,
+            "validation": 0,
+            "test": 0,
+        ]
+        for entry in collected.entries {
+            cohortCounts[entry.dataset.cohort, default: 0] += 1
+        }
+        let seedHash = TrainingDigest.sha256(Data(datasetHash.utf8)).dropFirst("sha256:".count)
+        let randomSeed = UInt64(seedHash.prefix(16), radix: 16) ?? 0
         let manifest = AdapterManifest(
             id: id,
             baseModel: runtime.modelName,
             parentAdapter: parent,
-            experienceHash: hash(of: collected.examples),
+            experienceHash: datasetHash,
+            datasetCohorts: cohortCounts,
+            datasetSchemaVersion: 1,
             hyperparameters: [
                 "rank": "8",
                 "scale": "2",
                 "learning_rate": "\(learningRate)",
-                "batch_size": "\(settings.trainingBatchSize)",
+                "batch_size": "1",
                 "passes": "\(passes)",
             ],
             systemPrompt: collected.examples.first?.systemPrompt ?? "",
@@ -231,14 +406,25 @@ final class Trainer: @unchecked Sendable {
             directory: directory,
             manifest: manifest,
             examples: collected.examples,
-            runs: collected.runs,
+            dataset: SessionDataset(
+                hash: datasetHash,
+                examples: collected.entries.enumerated().map { index, entry in
+                    var dataset = entry.dataset
+                    dataset.ordinal = index
+                    return dataset
+                },
+                cohortCounts: cohortCounts
+            ),
             passes: passes,
             checkpointEvery: settings.checkpointEverySteps,
-            initialStep: 0
+            initialStep: 0,
+            randomSeed: randomSeed,
+            learningRate: Float(learningRate)
         )
     }
 
-    private func runSession(_ session: TrainingSession, settings: AgentSettings) async {
+    private func runSession(_ originalSession: TrainingSession, settings: AgentSettings) async {
+        var session = originalSession
         let id = session.id
         let directory = session.directory
         sessionStartedAt = Date()
@@ -255,17 +441,23 @@ final class Trainer: @unchecked Sendable {
                 ? "Resuming \(scope) from \(session.manifest.parentAdapter ?? "base") at step \(session.initialStep)."
                 : "Training \(scope) from \(session.manifest.parentAdapter ?? "base")."
         )
-        adapterStore.write(session.manifest)
-        writeSession(session)
-        let sessionExamples = (0 ..< max(1, session.passes)).flatMap { _ in session.examples }
         do {
+            if session.initialStep == 0 {
+                session = try writeNewSession(session)
+                try markConsumed(session.dataset)
+            }
+            adapterStore.write(session.manifest)
+            let sessionExamples = (0 ..< max(1, session.passes)).flatMap { _ in session.examples }
             let result = try await runtime.train(
                 examples: sessionExamples,
                 adapterDirectory: directory,
                 parentAdapterDirectory: session.manifest.parentAdapter.flatMap { adapterStore.directory(for: $0) },
                 configuration: TrainingConfiguration(
                     checkpointEvery: session.checkpointEvery,
-                    learningRate: Float(settings.trainingLearningRate ?? 1e-5),
+                    learningRate: session.learningRate,
+                    batchSize: 1,
+                    randomSeed: session.randomSeed,
+                    datasetHash: session.dataset.hash,
                     tools: BrowserPrompt.tools
                 ),
                 shouldStop: { [activity] in activity.isRunning || Task.isCancelled },
@@ -287,6 +479,11 @@ final class Trainer: @unchecked Sendable {
                 }
             )
             adapterStore.addSteps(result.finalStep - result.initialStep)
+            guard ModelRuntime.adapterStep(at: directory) == result.finalStep,
+                  ModelRuntime.adapterServingStep(at: directory) == result.finalStep
+            else {
+                throw TrainingDataError.checkpointExportMismatch
+            }
             if activity.isRunning {
                 set(state: "paused", adapter: id, message: "Checkpoint saved; resumes when idle.")
                 return
@@ -327,9 +524,8 @@ final class Trainer: @unchecked Sendable {
     }
 
     /// A manifest still marked `training` names a session that did not finish.
-    /// Its record rebuilds the examples from the same runs in the same order;
-    /// if the record or the runs are gone, the session cannot be continued and
-    /// is marked stopped so it does not hold the trainer up.
+    /// Its frozen dataset manifest, not the source trajectories, reconstructs
+    /// exactly the examples and their order.
     private func resumedSession() -> TrainingSession? {
         let directories = (try? FileManager.default.contentsOfDirectory(
             at: AppPaths.adapters,
@@ -343,8 +539,13 @@ final class Trainer: @unchecked Sendable {
             }
             let initialStep = ModelRuntime.adapterStep(at: directory)
             let record = sessionRecord(in: directory)
-            let examples = record.map(examples(from:)) ?? []
-            guard initialStep > 0, !examples.isEmpty, let record else {
+            guard initialStep > 0, let record,
+                  let dataset = try? loadDataset(in: directory),
+                  dataset.hash == record.datasetHash,
+                  dataset.examples.count == record.exampleCount,
+                  initialStep <= record.exampleCount * max(1, record.passes),
+                  let examples = try? examples(from: dataset)
+            else {
                 var abandoned = manifest
                 abandoned.status = "stopped"
                 adapterStore.write(abandoned)
@@ -356,46 +557,121 @@ final class Trainer: @unchecked Sendable {
                 directory: directory,
                 manifest: manifest,
                 examples: examples,
-                runs: record.runs.map { URL(fileURLWithPath: $0) },
+                dataset: dataset,
                 passes: record.passes,
                 checkpointEvery: record.checkpointEvery,
-                initialStep: initialStep
+                initialStep: initialStep,
+                randomSeed: record.randomSeed,
+                learningRate: record.learningRate
             )
         }
         return nil
     }
 
-    private func examples(from record: SessionRecord) -> [TrainingExample] {
-        var sessionSettings = settings.settings
-        sessionSettings.recentCaptures = record.recentCaptures
+    private func examples(from dataset: SessionDataset) throws -> [TrainingExample] {
         var examples: [TrainingExample] = []
-        for path in record.runs {
-            let run = URL(fileURLWithPath: path)
-            guard let loaded = ConversationStore.load(from: run) else {
-                return []
-            }
-            examples.append(contentsOf: trainingExamples(
-                from: loaded.1,
-                settings: sessionSettings,
-                stepReviews: stepReviews(in: run)))
+        for entry in dataset.examples.sorted(by: { $0.ordinal < $1.ordinal }) {
+            examples.append(try trainingExample(from: entry))
         }
-        guard examples.count == record.exampleCount else { return [] }
         return examples
     }
 
-    private func writeSession(_ session: TrainingSession) {
+    @discardableResult
+    private func writeNewSession(_ session: TrainingSession) throws -> TrainingSession {
+        var frozen = session
+        frozen.dataset = try freezeDataset(session.dataset, in: session.directory)
+        frozen.dataset.hash = datasetHash(frozen.dataset)
+        frozen.manifest.experienceHash = frozen.dataset.hash
+        let datasetEncoder = JSONEncoder()
+        datasetEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        datasetEncoder.dateEncodingStrategy = .iso8601
+        try FS.atomicWrite(
+            datasetEncoder.encode(frozen.dataset),
+            to: session.directory
+                .appendingPathComponent("dataset", isDirectory: true)
+                .appendingPathComponent("manifest.json")
+        )
+        frozen.examples = try examples(from: frozen.dataset)
         let record = SessionRecord(
-            runs: session.runs.map(\.path),
-            exampleCount: session.examples.count,
-            passes: session.passes,
-            checkpointEvery: session.checkpointEvery,
-            recentCaptures: session.manifest.recentCaptures
+            datasetHash: frozen.dataset.hash,
+            exampleCount: frozen.examples.count,
+            passes: frozen.passes,
+            checkpointEvery: frozen.checkpointEvery,
+            recentCaptures: frozen.manifest.recentCaptures,
+            randomSeed: frozen.randomSeed,
+            learningRate: frozen.learningRate
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(record) {
-            try? FS.atomicWrite(data, to: session.directory.appendingPathComponent("session.json"))
+        let data = try encoder.encode(record)
+        try FS.atomicWrite(data, to: session.directory.appendingPathComponent("session.json"))
+        return frozen
+    }
+
+    private func freezeDataset(_ dataset: SessionDataset, in directory: URL) throws
+        -> SessionDataset
+    {
+        let datasetDirectory = directory.appendingPathComponent("dataset", isDirectory: true)
+        let imageDirectory = datasetDirectory.appendingPathComponent("images", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: imageDirectory,
+            withIntermediateDirectories: true
+        )
+        var frozen = dataset
+        for exampleIndex in frozen.examples.indices {
+            var entry = frozen.examples[exampleIndex]
+            for messageIndex in entry.record.messages.indices {
+                var imagePaths: [String] = []
+                for sourcePath in entry.record.messages[messageIndex].imagePaths {
+                    let data = try Data(contentsOf: URL(fileURLWithPath: sourcePath))
+                    let hash = TrainingDigest.sha256(data)
+                    guard entry.imageHashes[sourcePath] == hash else {
+                        throw TrainingDataError.sourceImageChanged(path: sourcePath)
+                    }
+                    let extensionName = URL(fileURLWithPath: sourcePath).pathExtension
+                    let name = String(hash.dropFirst("sha256:".count))
+                        + (extensionName.isEmpty ? "" : ".\(extensionName)")
+                    let destination = imageDirectory.appendingPathComponent(name)
+                    if !FileManager.default.fileExists(atPath: destination.path) {
+                        try FS.atomicWrite(data, to: destination)
+                    } else if TrainingDigest.sha256(try Data(contentsOf: destination)) != hash {
+                        throw TrainingDataError.immutableImageConflict(path: destination.path)
+                    }
+                    imagePaths.append(destination.path)
+                }
+                entry.record.messages[messageIndex].imagePaths = imagePaths
+            }
+            frozen.examples[exampleIndex] = entry
         }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(frozen)
+        try FS.atomicWrite(data, to: datasetDirectory.appendingPathComponent("manifest.json"))
+        return frozen
+    }
+
+    private func loadDataset(in directory: URL) throws -> SessionDataset {
+        let url = directory
+            .appendingPathComponent("dataset", isDirectory: true)
+            .appendingPathComponent("manifest.json")
+        let data = try Data(contentsOf: url)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let dataset = try decoder.decode(SessionDataset.self, from: data)
+        guard dataset.hash == datasetHash(dataset) else {
+            throw TrainingDataError.datasetHashMismatch
+        }
+        return dataset
+    }
+
+    private func datasetHash(_ dataset: SessionDataset) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        var canonical = dataset
+        canonical.hash = ""
+        return TrainingDigest.sha256((try? encoder.encode(canonical)) ?? Data())
     }
 
     private func sessionRecord(in directory: URL) -> SessionRecord? {
@@ -424,114 +700,411 @@ final class Trainer: @unchecked Sendable {
         for run in runs {
             adapterStore.noteComparison(run: run, settings: settings)
         }
+        let imports = AppPaths.adapters.appendingPathComponent(
+            "evaluation-imports",
+            isDirectory: true
+        )
+        let records = (try? FileManager.default.contentsOfDirectory(
+            at: imports,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        for recordURL in records {
+            guard let data = try? Data(contentsOf: recordURL),
+                  let object = try? JSONSerialization.jsonObject(with: data)
+                    as? [String: Any],
+                  object["schemaVersion"] as? NSNumber == 1,
+                  let runPath = object["run"] as? String,
+                  let comparisonHash = object["versionHash"] as? String
+            else {
+                continue
+            }
+            let run = URL(fileURLWithPath: runPath, isDirectory: true)
+                .standardizedFileURL
+            guard FrameComparison.load(from: run)?.versionHash == comparisonHash else {
+                continue
+            }
+            adapterStore.noteComparison(run: run, settings: settings)
+        }
     }
 
     private func collectExamples(_ settings: AgentSettings) -> CollectedExamples {
         let experienceURL = AppPaths.adapters.appendingPathComponent("experience.json")
-        var processed = (try? JSONDecoder().decode([String].self, from: Data(contentsOf: experienceURL))) ?? []
-        let processedSet = Set(processed)
+        var ledger = loadExperienceLedger(from: experienceURL)
+        let legacyPaths = Set(ledger.legacyPaths)
+        let consumedHashes = Set(
+            ledger.records.values
+                .filter { $0.state == "consumed" }
+                .flatMap(\.exampleHashes)
+        )
         let runs = (try? FileManager.default.contentsOfDirectory(
             at: AppPaths.trajectories,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         ))?.sorted { $0.lastPathComponent < $1.lastPathComponent } ?? []
         var collected = CollectedExamples()
+        var pendingHashes = Set<String>()
         for run in runs {
-            guard !processedSet.contains(run.path) else { continue }
+            guard !legacyPaths.contains(run.path) else { continue }
+            let conversationURL = run.appendingPathComponent("conversation.json")
+            guard let sourceVersionHash = canonicalFileHash(conversationURL) else {
+                continue
+            }
+            if isEvaluationRun(run) {
+                transitionExperience(
+                    &ledger,
+                    id: TrainingDigest.sha256(
+                        Data("held-out\n\(run.path)\n\(sourceVersionHash)".utf8)),
+                    sourcePath: run.path,
+                    runID: "",
+                    sourceVersionHash: sourceVersionHash,
+                    ratingHash: canonicalFileHash(
+                        run.appendingPathComponent("rating.json")) ?? "",
+                    reviewHash: canonicalFileHash(
+                        run.appendingPathComponent("step-reviews.json")) ?? "",
+                    state: "rejected",
+                    reason: "Held-out evaluation runs are never training data."
+                )
+                continue
+            }
             let ratingURL = run.appendingPathComponent("rating.json")
             guard let ratingData = try? Data(contentsOf: ratingURL),
                   let rating = try? JSONSerialization.jsonObject(with: ratingData) as? [String: Any],
                   let score = (rating["score"] as? NSNumber)?.doubleValue
-            else { continue }
-            processed.append(run.path)
-            // A run whose required checks failed cannot be evidence, whatever
-            // the judged score says: verify has the page log and the
-            // trajectory, and a required failure (an ungrounded batch, a
-            // missing confirmation) contradicts the rating.
-            if let verifyData = try? Data(contentsOf: run.appendingPathComponent("verify.json")),
-               let verify = try? JSONSerialization.jsonObject(with: verifyData) as? [String: Any],
-               (verify["requiredFailed"] as? Bool) == true
-            {
+            else {
+                transitionExperience(
+                    &ledger,
+                    id: TrainingDigest.sha256(
+                        Data("discovered\n\(run.path)\n\(sourceVersionHash)".utf8)),
+                    sourcePath: run.path,
+                    runID: "",
+                    sourceVersionHash: sourceVersionHash,
+                    ratingHash: "",
+                    reviewHash: "",
+                    state: "discovered",
+                    reason: "No complete rating is present."
+                )
                 continue
             }
-            // A synthetic or teacher run supplies training examples; its
-            // rating must not move the baseline a real candidate run is
-            // compared against. The record carries the teacher flag, so the
-            // rating file does not have to.
-            let loaded = ConversationStore.load(from: run)
-            let record = loaded?.1
-            let isSynthetic = (rating["synthetic"] as? Bool) ?? false
-            let isTeacher = record?.teacher ?? false
-            if !isSynthetic, !isTeacher, let record {
-                adapterStore.noteRating(run: run, record: record, score: score, settings: settings)
+            let reviewURL = run.appendingPathComponent("step-reviews.json")
+            guard let reviewHash = canonicalFileHash(reviewURL),
+                  let reviewsObject = try? JSONSerialization.jsonObject(
+                    with: Data(contentsOf: reviewURL)) as? [String: Any],
+                  let reviews = decodedStepReviews(from: reviewsObject)
+            else {
+                let id = TrainingDigest.sha256(
+                    Data("awaiting-review\n\(run.path)\n\(sourceVersionHash)".utf8))
+                transitionExperience(
+                    &ledger,
+                    id: id,
+                    sourcePath: run.path,
+                    runID: "",
+                    sourceVersionHash: sourceVersionHash,
+                    ratingHash: canonicalFileHash(ratingURL) ?? "",
+                    reviewHash: "",
+                    state: "discovered",
+                    reason: "No complete step review is present."
+                )
+                continue
             }
-            guard score >= 50 else { continue }
-            guard let record else { continue }
-            let reviews = stepReviews(in: run)
-            let examples = trainingExamples(from: record, settings: settings, stepReviews: reviews)
-            guard !examples.isEmpty else { continue }
-            collected.examples.append(contentsOf: examples)
-            collected.runs.append(run)
+            guard let record = ConversationStore.load(from: run)?.1 else {
+                continue
+            }
+            guard record.status != .running else {
+                continue
+            }
+            let verifyURL = run.appendingPathComponent("verify.json")
+            let verify = (try? Data(contentsOf: verifyURL)).flatMap {
+                try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+            }
+            let ratingHash = canonicalFileHash(ratingURL) ?? TrainingDigest.sha256(ratingData)
+            let isSynthetic = (rating["synthetic"] as? Bool) ?? false
+            let isTeacher = record.teacher
+            let verificationHash: String
+            let identityHash: String
+            let attemptID: String
+            if isSynthetic {
+                verificationHash = canonicalFileHash(verifyURL) ?? ""
+                identityHash = "synthetic"
+                attemptID = "synthetic"
+            } else {
+                let identityURL = run.appendingPathComponent("run-identity.json")
+                guard let identityData = try? Data(contentsOf: identityURL),
+                      let identity = try? JSONSerialization.jsonObject(with: identityData)
+                        as? [String: Any],
+                      let identityValue = identity["identityHash"] as? String,
+                      canonicalHash(identity, excluding: "identityHash") == identityValue,
+                      identity["runID"] as? String == record.id,
+                      identity["runDir"] as? String == run.standardizedFileURL.path,
+                      identity["trainingAllowed"] as? Bool == true,
+                      identity["split"] as? String != "test",
+                      identity["recordHash"] as? String
+                        == rawFileHash(run.appendingPathComponent("record.json")),
+                      identity["conversationHash"] as? String
+                        == rawFileHash(run.appendingPathComponent("conversation.json")),
+                      let attemptValue = identity["attemptID"] as? String,
+                      verify?["runID"] as? String == record.id,
+                      verify?["attemptID"] as? String == attemptValue,
+                      verify?["identityHash"] as? String == identityValue,
+                      rating["runID"] as? String == record.id,
+                      rating["identityHash"] as? String == identityValue,
+                      reviewsObject["runID"] as? String == record.id,
+                      reviewsObject["identityHash"] as? String == identityValue,
+                      let boundVerificationHash = canonicalFileHash(verifyURL)
+                else {
+                    transitionExperience(
+                        &ledger,
+                        id: TrainingDigest.sha256(
+                            Data("invalid-evidence\n\(run.path)\n\(sourceVersionHash)".utf8)),
+                        sourcePath: run.path,
+                        runID: record.id,
+                        sourceVersionHash: sourceVersionHash,
+                        ratingHash: ratingHash,
+                        reviewHash: reviewHash,
+                        state: "rejected",
+                        reason: "Run, verifier, rating and review identities do not match."
+                    )
+                    continue
+                }
+                verificationHash = boundVerificationHash
+                identityHash = identityValue
+                attemptID = attemptValue
+            }
+            let admission = RunAdmission(
+                id: "",
+                sourcePath: run.path,
+                runID: record.id,
+                sourceVersionHash: sourceVersionHash,
+                ratingHash: ratingHash,
+                reviewHash: reviewHash,
+                verificationHash: verificationHash,
+                identityHash: identityHash,
+                attemptID: attemptID,
+                verifierVersion: (verify?["schemaVersion"] as? NSNumber)?.intValue
+                    ?? (verify?["verifierVersion"] as? NSNumber)?.intValue ?? 0,
+                ratingVersion: (rating["schemaVersion"] as? NSNumber)?.intValue
+                    ?? (rating["ratingVersion"] as? NSNumber)?.intValue ?? 0,
+                reviewVersion: (reviewsObject["schemaVersion"] as? NSNumber)?.intValue
+                    ?? (reviewsObject["reviewVersion"] as? NSNumber)?.intValue ?? 0,
+                eligibilityVersion: Self.eligibilityVersion
+            )
+            var versionedAdmission = admission
+            versionedAdmission.id = codableHash(admission)
+            let admissionID = versionedAdmission.id
+            if ledger.records[admissionID]?.state == "consumed" {
+                continue
+            }
+            if verify == nil || verify?["requiredFailed"] as? Bool == true {
+                transitionExperience(
+                    &ledger,
+                    admission: versionedAdmission,
+                    state: "rejected",
+                    reason: "Verification is missing or a required check failed."
+                )
+                continue
+            }
+            if !isSynthetic, !isTeacher {
+                adapterStore.noteRating(
+                    run: run,
+                    record: record,
+                    score: score,
+                    settings: settings
+                )
+            }
+            guard score >= 50 else {
+                transitionExperience(
+                    &ledger,
+                    admission: versionedAdmission,
+                    state: "rejected",
+                    reason: "The rating is below the success threshold."
+                )
+                continue
+            }
+            transitionExperience(
+                &ledger,
+                admission: versionedAdmission,
+                state: "eligible",
+                reason: nil
+            )
+            do {
+                let entries = try extractedExamples(
+                    from: record,
+                    run: run,
+                    settings: settings,
+                    reviews: reviews,
+                    admission: versionedAdmission,
+                    ratingScore: score
+                )
+                guard !entries.isEmpty else {
+                    throw TrainingDataError.noEligibleTargets
+                }
+                let novel = entries.filter { entry in
+                    !consumedHashes.contains(entry.example.contentHash)
+                        && (isSynthetic
+                            || !pendingHashes.contains(entry.example.contentHash))
+                }
+                guard !novel.isEmpty else {
+                    transitionExperience(
+                        &ledger,
+                        admission: versionedAdmission,
+                        state: "rejected",
+                        reason: "All extracted example content was already consumed."
+                    )
+                    continue
+                }
+                pendingHashes.formUnion(novel.map(\.example.contentHash))
+                collected.entries.append(contentsOf: novel)
+                transitionExperience(
+                    &ledger,
+                    admission: versionedAdmission,
+                    state: "extracted",
+                    reason: nil,
+                    exampleHashes: novel.map(\.example.contentHash)
+                )
+            } catch {
+                transitionExperience(
+                    &ledger,
+                    admission: versionedAdmission,
+                    state: "rejected",
+                    reason: "Extraction failed: \(error.localizedDescription)"
+                )
+            }
         }
-        if let data = try? JSONEncoder().encode(processed) {
-            try? FS.atomicWrite(data, to: experienceURL)
+        do {
+            try saveExperienceLedger(ledger, to: experienceURL)
+        } catch {
+            AgentLog.write(
+                "save experience ledger failed at \(experienceURL.path): \(error.localizedDescription)"
+            )
+            return CollectedExamples()
         }
         return collected
     }
 
-    private func trainingExamples(
+    private func extractedExamples(
         from record: ConversationRecord,
+        run: URL,
         settings: AgentSettings,
-        stepReviews: [Int: Bool]? = nil
-    ) -> [TrainingExample] {
-        var result: [TrainingExample] = []
+        reviews: [Int: Bool],
+        admission: RunAdmission,
+        ratingScore: Double
+    ) throws -> [ExtractedExample] {
+        let assistantSteps = record.messages.compactMap { message -> Int? in
+            guard message.role == "assistant",
+                  !(message.toolCalls ?? []).isEmpty
+            else { return nil }
+            return message.step
+        }
+        let missingReviews = Set(assistantSteps).filter { reviews[$0] == nil }.sorted()
+        guard missingReviews.isEmpty else {
+            throw TrainingDataError.incompleteStepReviews(missing: missingReviews)
+        }
+        var result: [ExtractedExample] = []
         for (index, message) in record.messages.enumerated() where message.role == "assistant" {
             guard let calls = message.toolCalls, !calls.isEmpty else { continue }
-            if let stepReviews, stepReviews[message.step] == false { continue }
-            var prefix = record
-            prefix.messages = Array(record.messages[..<index])
-            let window = ConversationWindow.build(
-                record: prefix,
+            guard reviews[message.step] == true else { continue }
+            var snapshot = record
+            snapshot.messages = Array(record.messages[...index])
+            let content = try canonicalExampleContent(
+                record: snapshot,
+                recentCaptures: settings.recentCaptures
+            )
+            let cohort = record.teacher ? "teacher" : "development"
+            let split = cohort
+            let admissionHash = TrainingDigest.sha256(
+                Data("\(admission.id)\n\(content.hash)\n\(message.step)".utf8)
+            )
+            let dataset = DatasetExample(
+                ordinal: 0,
+                contentHash: content.hash,
+                admissionID: admission.id,
+                admissionHash: admissionHash,
+                sourcePath: run.path,
+                sourceRunID: record.id,
+                sourceVersionHash: admission.sourceVersionHash,
+                ratingHash: admission.ratingHash,
+                reviewHash: admission.reviewHash,
+                verificationHash: admission.verificationHash,
+                identityHash: admission.identityHash,
+                attemptID: admission.attemptID,
+                ratingScore: ratingScore,
+                reviewDecision: true,
+                verifierVersion: admission.verifierVersion,
+                ratingVersion: admission.ratingVersion,
+                reviewVersion: admission.reviewVersion,
+                eligibilityVersion: admission.eligibilityVersion,
+                extractionVersion: Self.extractionVersion,
+                cohort: cohort,
+                split: split,
+                originalMessageIndex: index,
+                turn: message.step,
                 recentCaptures: settings.recentCaptures,
-                characterBudget: 32_000
+                imageHashes: content.imageHashes,
+                record: snapshot
             )
-            let callText = calls.map { call in
-                "<tool_call>{\"name\": \"\(call.name)\", \"arguments\": \(call.argumentsJSON)}</tool_call>"
-            }.joined(separator: "\n")
-            let signature = [message.thinking, message.content, callText]
-                .compactMap { $0 }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
-            guard !signature.isEmpty else { continue }
-            let images = prefix.messages.last(where: { $0.isCapture })?.imagePaths ?? []
-            result.append(
-                TrainingExample(
-                    systemPrompt: record.systemPrompt,
-                    messages: window,
-                    target: message.chatMessage(),
-                    targetSignature: signature,
-                    imagePaths: images,
-                    step: message.step,
-                    gridColumns: record.grid.columns,
-                    gridRows: record.grid.rows,
-                    viewportWidth: record.viewport.width,
-                    viewportHeight: record.viewport.height
-                )
-            )
+            result.append(ExtractedExample(
+                example: try trainingExample(from: dataset),
+                dataset: dataset
+            ))
         }
         return result
     }
 
+    private func trainingExample(from entry: DatasetExample) throws -> TrainingExample {
+        let messages = entry.record.messages
+        guard let target = messages.last, target.role == "assistant",
+              let calls = target.toolCalls, !calls.isEmpty
+        else {
+            throw TrainingDataError.invalidTarget
+        }
+        var prefix = entry.record
+        prefix.messages.removeLast()
+        let window = ConversationWindow.build(
+            record: prefix,
+            recentCaptures: entry.recentCaptures,
+            characterBudget: 32_000
+        )
+        let content = try canonicalExampleContent(
+            record: entry.record,
+            recentCaptures: entry.recentCaptures
+        )
+        guard content.hash == entry.contentHash else {
+            throw TrainingDataError.exampleHashMismatch
+        }
+        let callText = calls.map { call in
+            "<tool_call>{\"name\": \"\(call.name)\", \"arguments\": \(call.argumentsJSON)}</tool_call>"
+        }.joined(separator: "\n")
+        let signature = [target.thinking, target.content, callText]
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        guard !signature.isEmpty else {
+            throw TrainingDataError.invalidTarget
+        }
+        let images = prefix.messages.last(where: { $0.isCapture })?.imagePaths ?? []
+        return TrainingExample(
+            systemPrompt: entry.record.systemPrompt,
+            messages: window,
+            target: target.chatMessage(),
+            targetSignature: signature,
+            imagePaths: images,
+            step: target.step,
+            gridColumns: entry.record.grid.columns,
+            gridRows: entry.record.grid.rows,
+            viewportWidth: entry.record.viewport.width,
+            viewportHeight: entry.record.viewport.height,
+            contentHash: entry.contentHash,
+            admissionHash: entry.admissionHash,
+            cohort: entry.cohort,
+            split: entry.split
+        )
+    }
+
     /// A step review marks each assistant batch as worth learning or not. A
-    /// batch that pressed on nothing is context for the correction that
-    /// follows, not a target: the next turn's window still carries its result
-    /// line, while the failed action itself supplies no example.
-    private func stepReviews(in run: URL) -> [Int: Bool]? {
-        let url = run.appendingPathComponent("step-reviews.json")
-        guard let data = try? Data(contentsOf: url),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let steps = object["steps"] as? [[String: Any]]
-        else { return nil }
+    /// batch that pressed on nothing remains context for the correction, while
+    /// the failed action itself supplies no target.
+    private func decodedStepReviews(from object: [String: Any]) -> [Int: Bool]? {
+        guard let steps = object["steps"] as? [[String: Any]] else { return nil }
         var reviews: [Int: Bool] = [:]
         for step in steps {
             guard let index = (step["step"] as? NSNumber)?.intValue,
@@ -542,7 +1115,254 @@ final class Trainer: @unchecked Sendable {
         return reviews.isEmpty ? nil : reviews
     }
 
+    private func canonicalExampleContent(
+        record: ConversationRecord,
+        recentCaptures: Int
+    ) throws -> CanonicalExampleContent {
+        var imageHashes: [String: String] = [:]
+        var messages: [[String: Any]] = []
+        for message in record.messages {
+            var imageValues: [String] = []
+            for path in message.imagePaths {
+                let hash = try? TrainingDigest.sha256(
+                    Data(contentsOf: URL(fileURLWithPath: path)))
+                guard let hash else {
+                    throw TrainingDataError.missingImage(path: path)
+                }
+                imageHashes[path] = hash
+                imageValues.append(hash)
+            }
+            let toolCalls: [[String: Any]] = (message.toolCalls ?? []).map { call in
+                [
+                    "name": call.name,
+                    "arguments": call.argumentsJSON,
+                    "id": call.id ?? NSNull(),
+                ]
+            }
+            messages.append([
+                "role": message.role,
+                "content": message.content,
+                "thinking": message.thinking ?? NSNull(),
+                "tool_calls": toolCalls,
+                "tool_call_id": message.toolCallID ?? NSNull(),
+                "tool_name": message.toolName ?? NSNull(),
+                "step": message.step,
+                "image_hashes": imageValues,
+            ])
+        }
+        let object: [String: Any] = [
+            "schema": Self.extractionVersion,
+            "system_prompt": record.systemPrompt,
+            "messages": messages,
+            "recent_captures": recentCaptures,
+            "character_budget": 32_000,
+            "model_snapshot": runtime.modelSnapshotFingerprint,
+            "image_dimension": runtime.imageDimension,
+            "thinking": true,
+            "tool_schema":
+                try ModelRuntime.toolSpecificationFingerprint(BrowserPrompt.tools),
+            "columns": record.grid.columns,
+            "rows": record.grid.rows,
+            "viewport_width": record.viewport.width,
+            "viewport_height": record.viewport.height,
+        ]
+        let data = try JSONSerialization.data(
+            withJSONObject: object,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )
+        return CanonicalExampleContent(
+            hash: TrainingDigest.sha256(data),
+            imageHashes: imageHashes
+        )
+    }
+
+    private func canonicalFileHash(_ url: URL) -> String? {
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let canonical = try? JSONSerialization.data(
+                withJSONObject: object,
+                options: [.sortedKeys, .withoutEscapingSlashes]
+              )
+        else {
+            return nil
+        }
+        return TrainingDigest.sha256(canonical)
+    }
+
+    private func rawFileHash(_ url: URL) -> String? {
+        (try? Data(contentsOf: url)).map(TrainingDigest.sha256)
+    }
+
+    private func canonicalHash(
+        _ object: [String: Any],
+        excluding excludedKey: String
+    ) -> String {
+        var canonical = object
+        canonical.removeValue(forKey: excludedKey)
+        guard let data = try? JSONSerialization.data(
+            withJSONObject: canonical,
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        ) else {
+            return ""
+        }
+        return TrainingDigest.sha256(data)
+    }
+
+    private func codableHash(_ value: some Encodable) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return TrainingDigest.sha256((try? encoder.encode(value)) ?? Data())
+    }
+
+    private func loadExperienceLedger(from url: URL) -> ExperienceLedger {
+        guard let data = try? Data(contentsOf: url) else {
+            return ExperienceLedger()
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let ledger = try? decoder.decode(ExperienceLedger.self, from: data) {
+            return ledger
+        }
+        if let legacy = try? decoder.decode([String].self, from: data) {
+            return ExperienceLedger(legacyPaths: legacy)
+        }
+        return ExperienceLedger()
+    }
+
+    private func saveExperienceLedger(_ ledger: ExperienceLedger, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        try FS.atomicWrite(encoder.encode(ledger), to: url)
+    }
+
+    private func transitionExperience(
+        _ ledger: inout ExperienceLedger,
+        id: String,
+        sourcePath: String,
+        runID: String,
+        sourceVersionHash: String,
+        ratingHash: String,
+        reviewHash: String,
+        verificationHash: String = "",
+        identityHash: String = "",
+        attemptID: String = "",
+        state: String,
+        reason: String?,
+        exampleHashes: [String] = []
+    ) {
+        let isNew = ledger.records[id] == nil
+        var record = ledger.records[id] ?? ExperienceRecord(
+            id: id,
+            sourcePath: sourcePath,
+            runID: runID,
+            sourceVersionHash: sourceVersionHash,
+            ratingHash: ratingHash,
+            reviewHash: reviewHash,
+            verificationHash: verificationHash,
+            identityHash: identityHash,
+            attemptID: attemptID,
+            state: state,
+            reason: reason,
+            exampleHashes: exampleHashes,
+            transitions: []
+        )
+        if isNew || record.state != state || record.reason != reason
+            || !exampleHashes.isEmpty
+        {
+            record.state = state
+            record.reason = reason
+            if !exampleHashes.isEmpty {
+                record.exampleHashes = exampleHashes
+            }
+            record.transitions.append(
+                ExperienceTransition(state: state, at: Date())
+            )
+        }
+        ledger.records[id] = record
+    }
+
+    private func transitionExperience(
+        _ ledger: inout ExperienceLedger,
+        admission: RunAdmission,
+        state: String,
+        reason: String?,
+        exampleHashes: [String] = []
+    ) {
+        transitionExperience(
+            &ledger,
+            id: admission.id,
+            sourcePath: admission.sourcePath,
+            runID: admission.runID,
+            sourceVersionHash: admission.sourceVersionHash,
+            ratingHash: admission.ratingHash,
+            reviewHash: admission.reviewHash,
+            verificationHash: admission.verificationHash,
+            identityHash: admission.identityHash,
+            attemptID: admission.attemptID,
+            state: state,
+            reason: reason,
+            exampleHashes: exampleHashes
+        )
+    }
+
+    private func markConsumed(_ dataset: SessionDataset) throws {
+        let url = AppPaths.adapters.appendingPathComponent("experience.json")
+        var ledger = loadExperienceLedger(from: url)
+        for entry in dataset.examples {
+            guard var record = ledger.records[entry.admissionID] else { continue }
+            record.state = "consumed"
+            record.reason = nil
+            record.exampleHashes = Array(
+                Set(record.exampleHashes + [entry.contentHash])
+            ).sorted()
+            record.transitions.append(
+                ExperienceTransition(state: "consumed", at: Date())
+            )
+            ledger.records[entry.admissionID] = record
+        }
+        try saveExperienceLedger(ledger, to: url)
+    }
+
+    private func isEvaluationRun(_ run: URL) -> Bool {
+        let identityURL = run.appendingPathComponent("run-identity.json")
+        if let data = try? Data(contentsOf: identityURL),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           object["trainingAllowed"] as? Bool == false || object["split"] as? String == "test"
+        {
+            return true
+        }
+        return FileManager.default.fileExists(
+            atPath: run.appendingPathComponent("evaluation-cohort.json").path)
+    }
+
+    private func evaluationIsolationIsActive() -> Bool {
+        let directory = AppPaths.root.appendingPathComponent(
+            "evaluation-runs",
+            isDirectory: true
+        )
+        let markers = (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        return markers.contains { marker in
+            guard let data = try? Data(contentsOf: marker),
+                  let object = try? JSONSerialization.jsonObject(with: data)
+                    as? [String: Any]
+            else {
+                return false
+            }
+            return object["trainingAllowed"] as? Bool == false
+                && object["split"] as? String == "test"
+        }
+    }
+
     private func budgetReason(_ settings: AgentSettings) -> String? {
+        if settings.trainingBatchSize != 1 {
+            return
+                "trainingBatchSize \(settings.trainingBatchSize) is unsupported; only 1 is implemented."
+        }
         if adapterStore.totalSteps >= settings.maxTrainingSteps {
             return "Step budget reached."
         }
@@ -568,15 +1388,6 @@ final class Trainer: @unchecked Sendable {
             total += Int64(values?.fileSize ?? 0)
         }
         return total
-    }
-
-    private func hash(of examples: [TrainingExample]) -> String {
-        var hasher = Hasher()
-        for example in examples {
-            hasher.combine(example.targetSignature)
-            hasher.combine(example.imagePaths)
-        }
-        return String(hasher.finalize())
     }
 
     private func set(

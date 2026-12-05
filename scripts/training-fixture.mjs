@@ -166,12 +166,37 @@ for (let index = 0; index < count; index += 1) {
   };
   await writeJSON(join(runDir, "conversation.json"), record);
   await writeJSON(join(runDir, "rating.json"), {
+    schemaVersion: 1,
+    ratingVersion: 1,
+    evaluatorKind: "fixture",
     score: 100,
     success: true,
     synthetic: true,
     justification: "Training fixture: one real assistant turn, repeated. Not an evaluation.",
     run: runDir,
     ratedAt: stamp,
+  });
+  await writeJSON(join(runDir, "verify.json"), {
+    schemaVersion: 1,
+    verifierVersion: 1,
+    verdict: "success",
+    score: 1,
+    requiredFailed: false,
+    timedOut: false,
+  });
+  await writeJSON(join(runDir, "step-reviews.json"), {
+    schemaVersion: 1,
+    reviewVersion: 1,
+    reviewedAt: stamp,
+    task: sourceRecord.task,
+    steps: [
+      {
+        step: target.step ?? 1,
+        landed: true,
+        train: true,
+        reason: "Synthetic training fixture copied from a real teacher turn.",
+      },
+    ],
   });
 }
 
@@ -200,8 +225,10 @@ console.log(
         thinkingCharacters: (target.thinking ?? "").length,
         calls: (target.toolCalls ?? []).length,
       },
-      launch: `AGENT_BROWSER_DATA_DIR=${dataDir} scripts/run-app-test.sh 2> /tmp/training-fixture-stderr.log`,
-      log: "tail -f /tmp/training-fixture-stderr.log",
+      launch:
+        `AGENT_BROWSER_DATA_DIR=${dataDir} scripts/run-app-test.sh `
+        + `--cdp-full-access 2> ${join(dataDir, "training-fixture-stderr.log")}`,
+      log: `tail -f ${join(dataDir, "training-fixture-stderr.log")}`,
     },
     null,
     2

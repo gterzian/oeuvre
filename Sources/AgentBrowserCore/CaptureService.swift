@@ -8,11 +8,54 @@ struct Capture: @unchecked Sendable {
     var viewport: CGSize
     var step: Int
     var caption: String
+    var settlement: ObservationConfidence = .unavailable
 }
 
-enum SettleOutcome: Sendable {
-    case settled
-    case stillActive
+enum SettlementKind: String, Codable, Sendable {
+    case engineQuiescent
+    case visibleChange
+    case fixedWait
+    case noComposition
+    case deadline
+}
+
+struct ObservationConfidence: Codable, Sendable, Equatable {
+    var settlement: SettlementKind
+    var confidence: String
+    var observedAt: Date
+    var waitedSeconds: TimeInterval
+    var compositionCount: Int
+    var navigationCount: Int
+
+    static var unavailable: ObservationConfidence {
+        ObservationConfidence(
+            settlement: .noComposition,
+            confidence: "low",
+            observedAt: Date(),
+            waitedSeconds: 0,
+            compositionCount: 0,
+            navigationCount: 0
+        )
+    }
+
+    var caption: String {
+        let evidence: String
+        switch settlement {
+        case .engineQuiescent:
+            evidence = "settled by engine quiescence, confidence=high"
+        case .visibleChange:
+            evidence = "settled after visible change, confidence=high"
+        case .fixedWait:
+            evidence = "capture after fixed wait, confidence=medium"
+        case .noComposition:
+            evidence = "no composition observed before deadline, confidence=low"
+        case .deadline:
+            evidence =
+                "capture after settle deadline, confidence=low; page still active"
+        }
+        let age = max(0, Int(Date().timeIntervalSince(observedAt) * 1000))
+        return "\(evidence), age=\(age)ms"
+    }
 }
 
 /// Opt-in composition tracing. Set `AGENT_BROWSER_TRACE_LAYERS=1` to see each
@@ -88,35 +131,64 @@ final class CaptureService: @unchecked Sendable {
     /// updates and animations to their quiet point.
     func captureAfterActions(step: Int, timeout: TimeInterval = 10) async -> Capture {
         let outcome = await settle(timeout: timeout)
-        return await makeCapture(step: step, region: nil, note: outcome)
+        return await makeCapture(step: step, region: nil, evidence: outcome)
     }
 
     /// A `capture` call. Reuses the last composition when no change is marked.
     func captureNow(step: Int, region: CGRect?, frames: Int, frameInterval: TimeInterval = 0.12) async -> [Capture] {
         let count = max(1, min(frames, 6))
+        let regionalGrid = region.map { self.grid.refined(region: $0) }
         if count > 1 {
             var captures: [Capture] = []
             for index in 0..<count {
-                _ = await settle(timeout: 2)
-                captures.append(await makeCapture(step: step, region: region, note: .settled))
+                let evidence = await settle(timeout: 2)
+                captures.append(
+                    await makeCapture(
+                        step: step,
+                        region: region,
+                        evidence: evidence,
+                        regionalGrid: regionalGrid
+                    )
+                )
                 if index < count - 1 {
                     try? await Task.sleep(for: .seconds(frameInterval))
                 }
             }
             return captures
         }
+        var evidence: ObservationConfidence
         if store.changeMark > lastCaptureMark {
-            _ = await settle(timeout: 5)
+            evidence = await settle(timeout: 5)
+        } else {
+            evidence = ObservationConfidence(
+                settlement: .engineQuiescent,
+                confidence: "high",
+                observedAt: Date(),
+                waitedSeconds: 0,
+                compositionCount: store.currentGeneration,
+                navigationCount: lock.withLock { navigationMark }
+            )
         }
-        return [await makeCapture(step: step, region: region, note: .settled)]
+        return [
+            await makeCapture(
+                step: step,
+                region: region,
+                evidence: evidence,
+                regionalGrid: regionalGrid
+            )
+        ]
     }
 
-    func wait(milliseconds: Int) async -> Capture {
+    func wait(milliseconds: Int, step: Int) async -> Capture {
         if milliseconds > 0 {
             try? await Task.sleep(for: .milliseconds(milliseconds))
         }
-        let outcome = await settle(timeout: 10)
-        return await makeCapture(step: 0, region: nil, note: outcome)
+        var evidence = await settle(timeout: 10)
+        evidence.settlement =
+            evidence.settlement == .engineQuiescent ? .fixedWait : evidence.settlement
+        evidence.confidence =
+            evidence.settlement == .fixedWait ? "medium" : evidence.confidence
+        return await makeCapture(step: step, region: nil, evidence: evidence)
     }
 
     /// `wait` with `until: change`: no opportunity is granted while waiting.
@@ -133,16 +205,49 @@ final class CaptureService: @unchecked Sendable {
             _ = await settle(timeout: 3)
             let image = currentBaseImage()
             if ImageSupport.hash(image) != baseline {
-                return (await makeCapture(step: step, region: nil, note: .settled), true)
+                let evidence = ObservationConfidence(
+                    settlement: .visibleChange,
+                    confidence: "high",
+                    observedAt: Date(),
+                    waitedSeconds: Date().timeIntervalSince(deadline.addingTimeInterval(
+                        -Double(maxMilliseconds) / 1000
+                    )),
+                    compositionCount: store.currentGeneration,
+                    navigationCount: lock.withLock { navigationMark }
+                )
+                return (
+                    await makeCapture(step: step, region: nil, evidence: evidence),
+                    true
+                )
             }
         }
-        return (await makeCapture(step: step, region: nil, note: .stillActive), false)
+        let evidence = ObservationConfidence(
+            settlement: .deadline,
+            confidence: "low",
+            observedAt: Date(),
+            waitedSeconds: Double(maxMilliseconds) / 1000,
+            compositionCount: store.currentGeneration,
+            navigationCount: lock.withLock { navigationMark }
+        )
+        return (
+            await makeCapture(step: step, region: nil, evidence: evidence),
+            false
+        )
     }
 
     // MARK: - Settling
 
-    func settle(timeout: TimeInterval = 10) async -> SettleOutcome {
-        guard let engine else { return .stillActive }
+    func settle(timeout: TimeInterval = 10) async -> ObservationConfidence {
+        guard let engine else {
+            return ObservationConfidence(
+                settlement: .noComposition,
+                confidence: "low",
+                observedAt: Date(),
+                waitedSeconds: 0,
+                compositionCount: store.currentGeneration,
+                navigationCount: lock.withLock { navigationMark }
+            )
+        }
         let start = Date()
         let deadline = start.addingTimeInterval(timeout)
         var lastGeneration = store.currentGeneration
@@ -175,14 +280,35 @@ final class CaptureService: @unchecked Sendable {
             }
             let elapsed = Date().timeIntervalSince(start)
             if sawComposition, elapsed > 0.2, Date().timeIntervalSince(quietStart) > 0.16 {
-                return .settled
+                return ObservationConfidence(
+                    settlement: .engineQuiescent,
+                    confidence: "high",
+                    observedAt: Date(),
+                    waitedSeconds: elapsed,
+                    compositionCount: store.currentGeneration,
+                    navigationCount: navigationMark
+                )
             }
             if !sawComposition, Date().timeIntervalSince(lastActivity) > 1.0 {
-                return .stillActive
+                return ObservationConfidence(
+                    settlement: .noComposition,
+                    confidence: "low",
+                    observedAt: Date(),
+                    waitedSeconds: Date().timeIntervalSince(start),
+                    compositionCount: store.currentGeneration,
+                    navigationCount: navigationMark
+                )
             }
             try? await Task.sleep(for: .milliseconds(15))
         }
-        return .stillActive
+        return ObservationConfidence(
+            settlement: .deadline,
+            confidence: "low",
+            observedAt: Date(),
+            waitedSeconds: Date().timeIntervalSince(start),
+            compositionCount: store.currentGeneration,
+            navigationCount: lock.withLock { navigationMark }
+        )
     }
 
     // MARK: - Composition
@@ -217,14 +343,18 @@ final class CaptureService: @unchecked Sendable {
         return ImageSupport.pngData(image)
     }
 
-    private func makeCapture(step: Int, region: CGRect?, note: SettleOutcome) async -> Capture {
+    private func makeCapture(
+        step: Int,
+        region: CGRect?,
+        evidence: ObservationConfidence,
+        regionalGrid: GridDescriptor? = nil
+    ) async -> Capture {
         let viewport = store.viewportSize
         let base = currentBaseImage()
         let descriptor: GridDescriptor
         let image: CGImage
         if let region {
-            let grid = lock.withLock { activeGrid }
-            let refined = grid.refined(region: region)
+            let refined = regionalGrid ?? lock.withLock { activeGrid.refined(region: region) }
             descriptor = refined
             image = cropAndScale(base, region: refined.origin, scale: 2, grid: refined, viewport: viewport)
         } else {
@@ -235,15 +365,24 @@ final class CaptureService: @unchecked Sendable {
                 : base
         }
         let png = ImageSupport.pngData(image) ?? Data()
-        let status = note == .stillActive ? " — still active after the deadline" : ""
-        let caption = "Step \(step), \(descriptor.caption), viewport \(Int(viewport.width)) by \(Int(viewport.height)) points\(status)"
+        let coordinateContract: String
+        if let region {
+            coordinateContract =
+                "regional capture: refined action grid maps region x=\(Int(region.minX)), y=\(Int(region.minY)), w=\(Int(region.width)), h=\(Int(region.height)) into the viewport; this descriptor is authoritative for the next action batch"
+        } else {
+            coordinateContract =
+                "viewport action grid is authoritative for the next action batch"
+        }
+        let caption =
+            "Step \(step), \(descriptor.caption), viewport \(Int(viewport.width)) by \(Int(viewport.height)) points; \(coordinateContract); \(evidence.caption)"
         let capture = Capture(
             image: image,
             png: png,
             grid: descriptor,
             viewport: viewport,
             step: step,
-            caption: caption
+            caption: caption,
+            settlement: evidence
         )
         lock.withLock {
             activeGrid = descriptor

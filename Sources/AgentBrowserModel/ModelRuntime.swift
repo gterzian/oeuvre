@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 @preconcurrency import MLX
 import MLXLMCommon
 import MLXVLM
@@ -20,6 +21,8 @@ public struct ModelReply: @unchecked Sendable {
     public var stopped: Bool
     /// Whether this turn reused the task's session, and so its KV cache.
     public var reusedSession: Bool
+    /// Stable digest of the complete input configuration used by this session.
+    public var sessionFingerprint: String
 
     public var tokensPerSecond: Double {
         guard generationTime > 0 else { return 0 }
@@ -30,11 +33,13 @@ public struct ModelReply: @unchecked Sendable {
 public enum ModelRuntimeError: Error, LocalizedError {
     case noModelDirectory
     case failedToLoad(String)
+    case unsupportedLoRAConfiguration(String)
 
     public var errorDescription: String? {
         switch self {
         case .noModelDirectory: "The model directory is not configured."
         case .failedToLoad(let message): "The model could not load: \(message)"
+        case .unsupportedLoRAConfiguration(let message): message
         }
     }
 }
@@ -42,6 +47,25 @@ public enum ModelRuntimeError: Error, LocalizedError {
 /// The MLX model and the chat-template renderer. The loop owns the model
 /// weights; the harness asks this actor for one reply at a time.
 public actor ModelRuntime {
+    public final class PromptHistory: @unchecked Sendable {
+        private let lock = NSLock()
+        private var messages: [Chat.Message]?
+
+        public init(_ messages: [Chat.Message]) {
+            self.messages = messages
+        }
+
+        fileprivate func consume() -> [Chat.Message] {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let messages else {
+                preconditionFailure("prompt history was consumed more than once")
+            }
+            self.messages = nil
+            return messages
+        }
+    }
+
     public struct Configuration: Sendable {
         /// What one turn may generate, thinking block included. A turn that
         /// spends the whole budget inside the reason has no room left for the
@@ -78,6 +102,7 @@ public actor ModelRuntime {
     private let configuration: Configuration
     private var containerTask: Task<ModelContainer, Error>?
     private var loadedAdapterID: String?
+    private var loadedAdapterFingerprint: String?
     private var loadedAdapter: (any ModelAdapter)?
 
     /// The session of the task in flight. A `ChatSession` owns the KV cache, so
@@ -88,9 +113,7 @@ public actor ModelRuntime {
 
     private final class TaskSession {
         let session: ChatSession
-        let systemPrompt: String
-        let thinking: Bool
-        let toolSignature: Int
+        let fingerprint: SessionFingerprint
         /// Fingerprints of the messages the session has been given. The model's
         /// own assistant turns are not part of it: the session appends those
         /// itself, and its rendering of them need not match the transcript.
@@ -98,16 +121,60 @@ public actor ModelRuntime {
 
         init(
             session: ChatSession,
-            systemPrompt: String,
-            thinking: Bool,
-            toolSignature: Int,
+            fingerprint: SessionFingerprint,
             sent: [MessageFingerprint]
         ) {
             self.session = session
-            self.systemPrompt = systemPrompt
-            self.thinking = thinking
-            self.toolSignature = toolSignature
+            self.fingerprint = fingerprint
             self.sent = sent
+        }
+    }
+
+    private struct SessionFingerprint: Equatable, Sendable {
+        var modelDirectory: String
+        var modelConfiguration: String
+        var adapterID: String
+        var adapterConfiguration: String
+        var systemPrompt: String
+        var tools: String
+        var thinking: Bool
+        var maxTokens: Int
+        var temperature: Float
+        var imageDimension: Int
+
+        var digest: String {
+            let fields = [
+                modelDirectory,
+                modelConfiguration,
+                adapterID,
+                adapterConfiguration,
+                systemPrompt,
+                tools,
+                thinking.description,
+                String(maxTokens),
+                String(temperature),
+                String(imageDimension),
+            ].joined(separator: "\u{0}")
+            return ModelRuntime.stableFingerprint(Data(fields.utf8))
+        }
+    }
+
+    private final class PromptInputBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var input: UserInput?
+
+        init(_ input: UserInput) {
+            self.input = input
+        }
+
+        func consume() -> UserInput {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let input else {
+                preconditionFailure("prompt input was consumed more than once")
+            }
+            self.input = nil
+            return input
         }
     }
 
@@ -136,6 +203,10 @@ public actor ModelRuntime {
         configuration.imageDimension
     }
 
+    public nonisolated var modelSnapshotFingerprint: String {
+        Self.modelConfigurationFingerprint(directory: configuration.modelDirectory)
+    }
+
     /// MLX keeps freed GPU buffers in a cache bounded by `Memory.cacheLimit`,
     /// whose default is the device memory limit. A long session then grows to
     /// the largest step's peak and stays there, and the OS starts compressing
@@ -153,7 +224,21 @@ public actor ModelRuntime {
 
     public func loadAdapter(id: String?, directory: URL?) async throws {
         let targetID = directory == nil ? nil : (id ?? directory!.lastPathComponent)
-        if targetID == loadedAdapterID { return }
+        let targetFingerprint = try directory.map(Self.adapterFingerprint)
+        try Self.validateAdapterEnvironment(
+            adapterID: targetID,
+            modelDirectory: configuration.modelDirectory,
+            trainingEnabled: false
+        )
+        if targetID == loadedAdapterID,
+           targetFingerprint == loadedAdapterFingerprint
+        {
+            return
+        }
+        // A model session is a cache of one exact set of weights. Invalidate it
+        // before the adapter mutation, so a failure leaves no reusable cache
+        // that can be mistaken for the new weights.
+        invalidateTaskSession()
         let container = try await container()
         let previous = loadedAdapter
         let next: (any ModelAdapter)? = try directory.map { try LoRAContainer.from(directory: $0) }
@@ -167,6 +252,7 @@ public actor ModelRuntime {
         }
         loadedAdapter = next
         loadedAdapterID = targetID
+        loadedAdapterFingerprint = targetFingerprint
     }
 
     /// One model turn over the supplied window. The last message is the turn
@@ -183,7 +269,14 @@ public actor ModelRuntime {
             maxTokens: configuration.maxTokens,
             temperature: configuration.temperature
         )
-        let signature = Self.toolSignature(tools)
+        let fingerprint = try Self.sessionFingerprint(
+            configuration: configuration,
+            adapterID: loadedAdapterID,
+            adapterFingerprint: loadedAdapterFingerprint,
+            systemPrompt: systemPrompt,
+            tools: tools,
+            thinking: thinkingEnabled
+        )
         let built = try makeStream(
             container: container,
             systemPrompt: systemPrompt,
@@ -191,7 +284,7 @@ public actor ModelRuntime {
             tools: tools,
             parameters: parameters,
             thinking: thinkingEnabled,
-            toolSignature: signature
+            fingerprint: fingerprint
         )
         let reused = built.reused
         let started = Date()
@@ -251,13 +344,18 @@ public actor ModelRuntime {
             timeToFirstToken: firstToken.map { $0.timeIntervalSince(started) },
             generationTime: end.timeIntervalSince(started),
             stopped: stopped,
-            reusedSession: reused
+            reusedSession: reused,
+            sessionFingerprint: fingerprint.digest
         )
     }
 
 
     /// Ends the session of the current task and releases its KV cache.
     public func endSession() {
+        invalidateTaskSession()
+    }
+
+    private func invalidateTaskSession() {
         sessionLock.lock()
         taskSession = nil
         sessionLock.unlock()
@@ -274,7 +372,7 @@ public actor ModelRuntime {
         tools: [ToolSpec],
         parameters: GenerateParameters,
         thinking: Bool,
-        toolSignature: Int
+        fingerprint: SessionFingerprint
     ) throws -> (stream: AsyncThrowingStream<Generation, Error>, reused: Bool) {
         let messages = history.isEmpty ? [Chat.Message.user("Continue.")] : history
         // The model's own assistant turns are not part of the comparison: the
@@ -287,9 +385,7 @@ public actor ModelRuntime {
         defer { sessionLock.unlock() }
 
         if let existing = taskSession,
-           existing.systemPrompt == systemPrompt,
-           existing.thinking == thinking,
-           existing.toolSignature == toolSignature,
+           existing.fingerprint == fingerprint,
            fingerprints.count > existing.sent.count,
            Array(fingerprints.prefix(existing.sent.count)) == existing.sent
         {
@@ -323,9 +419,7 @@ public actor ModelRuntime {
         )
         taskSession = TaskSession(
             session: session,
-            systemPrompt: systemPrompt,
-            thinking: thinking,
-            toolSignature: toolSignature,
+            fingerprint: fingerprint,
             sent: fingerprints
         )
         return (session.streamDetails(to: messages), false)
@@ -358,13 +452,151 @@ public actor ModelRuntime {
         return String(message.content[omission.upperBound...])
     }
 
-    private static func toolSignature(_ tools: [ToolSpec]) -> Int {
-        var hasher = Hasher()
-        for tool in tools {
-            let function = tool["function"] as? [String: any Sendable]
-            hasher.combine(function?["name"] as? String ?? "")
+    /// Counts the exact prepared model input, including the chat template and
+    /// image-pad positions produced by the model's media processor.
+    public func promptTokenCount(
+        systemPrompt: String,
+        history: PromptHistory,
+        tools: [ToolSpec],
+        thinking: Bool? = nil
+    ) async throws -> Int {
+        let container = try await container()
+        let messages = [Chat.Message.system(systemPrompt)] + history.consume()
+        let imageDimension = configuration.imageDimension
+        let thinkingEnabled = thinking ?? configuration.thinking
+        let tokenInput = UserInput(
+            chat: messages,
+            processing: UserInput.Processing(
+                resize: CGSize(
+                    width: imageDimension,
+                    height: imageDimension
+                )
+            ),
+            tools: tools,
+            additionalContext: ["enable_thinking": thinkingEnabled]
+        )
+        let inputBox = PromptInputBox(tokenInput)
+        return try await container.perform { context async throws -> Int in
+            let prepared = try await context.processor.prepare(
+                input: inputBox.consume()
+            )
+            return prepared.text.tokens.dim(-1)
         }
-        return hasher.finalize()
+    }
+
+    public nonisolated static func validateAdapterEnvironment(
+        adapterID: String?,
+        modelDirectory: URL,
+        trainingEnabled: Bool
+    ) throws {
+        guard adapterID != nil || trainingEnabled else { return }
+        let configurationURL = modelDirectory.appendingPathComponent("config.json")
+        let modelType = (try? Data(contentsOf: configurationURL))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            .flatMap { $0["model_type"] as? String }
+        let usesQwen35 =
+            modelType == "qwen3_5"
+            || modelDirectory.lastPathComponent.lowercased().contains("qwen3.5")
+        guard usesQwen35 else { return }
+        guard ProcessInfo.processInfo.environment["MLX_QWEN_FOUR_GDN"] == "0" else {
+            throw ModelRuntimeError.unsupportedLoRAConfiguration(
+                "LoRA is unsupported for Qwen3.5 while its fused GDN projections are enabled. Start the process with MLX_QWEN_FOUR_GDN=0 before loading the model."
+            )
+        }
+    }
+
+    private static func sessionFingerprint(
+        configuration: Configuration,
+        adapterID: String?,
+        adapterFingerprint: String?,
+        systemPrompt: String,
+        tools: [ToolSpec],
+        thinking: Bool
+    ) throws -> SessionFingerprint {
+        let modelConfiguration = modelConfigurationFingerprint(
+            directory: configuration.modelDirectory
+        )
+        return SessionFingerprint(
+            modelDirectory: configuration.modelDirectory.standardizedFileURL.path,
+            modelConfiguration: modelConfiguration,
+            adapterID: adapterID ?? "base",
+            adapterConfiguration: adapterFingerprint ?? "base",
+            systemPrompt: systemPrompt,
+            tools: try toolSpecificationFingerprint(tools),
+            thinking: thinking,
+            maxTokens: configuration.maxTokens,
+            temperature: configuration.temperature,
+            imageDimension: configuration.imageDimension
+        )
+    }
+
+    private static func foundationJSONValue(_ value: Any) -> Any {
+        if let dictionary = value as? [String: any Sendable] {
+            return dictionary.mapValues { foundationJSONValue($0) }
+        }
+        if let array = value as? [any Sendable] {
+            return array.map { foundationJSONValue($0) }
+        }
+        return value
+    }
+
+    public static func toolSpecificationFingerprint(_ tools: [ToolSpec]) throws -> String {
+        let data = try JSONSerialization.data(
+            withJSONObject: tools.map(foundationJSONValue),
+            options: [.sortedKeys, .withoutEscapingSlashes]
+        )
+        return stableFingerprint(data)
+    }
+
+    private static func modelConfigurationFingerprint(directory: URL) -> String {
+        let names = [
+            "config.json",
+            "generation_config.json",
+            "preprocessor_config.json",
+            "processor_config.json",
+            "tokenizer_config.json",
+            "tokenizer.json",
+            "chat_template.jinja",
+        ]
+        var aggregate = Data()
+        for name in names {
+            let path = directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath: path.path),
+                  let data = try? Data(contentsOf: path)
+            else { continue }
+            aggregate.append(Data(name.utf8))
+            aggregate.append(0)
+            aggregate.append(data)
+            aggregate.append(0)
+        }
+        return aggregate.isEmpty ? "missing-config" : stableFingerprint(aggregate)
+    }
+
+    private static func adapterFingerprint(directory: URL) throws -> String {
+        var aggregate = Data()
+        let urls = try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ).sorted { $0.lastPathComponent < $1.lastPathComponent }
+        for url in urls {
+            let values = try url.resourceValues(forKeys: [.isRegularFileKey])
+            guard values.isRegularFile == true else { continue }
+            aggregate.append(Data(url.lastPathComponent.utf8))
+            aggregate.append(0)
+            aggregate.append(try Data(contentsOf: url))
+            aggregate.append(0)
+        }
+        guard !aggregate.isEmpty else {
+            throw ModelRuntimeError.failedToLoad(
+                "adapter directory \(directory.path) contains no loadable files"
+            )
+        }
+        return stableFingerprint(aggregate)
+    }
+
+    private static func stableFingerprint(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
     public func containerForTraining() async throws -> ModelContainer {

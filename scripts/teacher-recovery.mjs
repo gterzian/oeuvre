@@ -7,8 +7,7 @@
 //   scripts/teacher-recovery.mjs [--name Grace] [--environment hello-grace] [--wrong E7]
 
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dataRoot } from "../.agents/skills/agent-browser-test/scripts/lib.mjs";
@@ -72,7 +71,8 @@ writeFileSync(
 const task = `Fill in ${name} as the name, check the agreement, and submit the form.`;
 const started = runTeacher("start", environment, task);
 console.log(`run ${started.runDir}`);
-const scratch = mkdtempSync(join(tmpdir(), "teacher-recovery-"));
+const scratch = join(dataRoot, "scratch", `teacher-recovery-${Date.now()}-${process.pid}`);
+mkdirSync(scratch, { recursive: true });
 function batchFile(index, batch) {
   const path = join(scratch, `batch-${index}.json`);
   writeFileSync(path, JSON.stringify(batch, null, 2));

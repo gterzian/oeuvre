@@ -15,3 +15,16 @@ mutable struct to this crate.
 The crate depends on the `webview`, `automation` and `ipc_messages` packages of
 the local formal-web clone. The app links the release static library; the
 helpers are copied into the bundle by `scripts/build-app.sh`.
+
+The crate owns the browser policy that gates what the harness may reach. It
+reads `AGENT_BROWSER_DATA_DIR`, `AGENT_BROWSER_ALLOWED_FILE_ROOTS`,
+`AGENT_BROWSER_ALLOWED_ORIGINS` and `AGENT_BROWSER_CDP_FULL_ACCESS` once at
+`agentbrowser_create`, and rejects a malformed value by failing creation rather
+than starting with a wider policy. Navigation is limited to `about:blank`, file
+URLs under an allowed root and the configured network origins; the standard
+`Page`, `Runtime`, `Input`, `DOM` and `Accessibility` automation operations are
+off unless full access is enabled. `navigation_requested` returns a veto: Swift
+answers it from the running task's scope, and a `false` answer makes the
+navigate call fail with `navigation rejected by task policy` and a log line
+naming the URL. The task-level veto has no end-to-end test yet; README's Known
+limits says what it needs.

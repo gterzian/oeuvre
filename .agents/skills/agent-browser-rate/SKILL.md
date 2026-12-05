@@ -65,19 +65,25 @@ for a preference instead:
 node .agents/skills/agent-browser-rate/scripts/prepare <run A> --compare <run B>
 ```
 
-Both runs must carry the same task. The rater gets four frames — A's first and
-last, then B's — and answers A, B or same, with slight or clear as the margin.
+Both runs must be trainer-isolated test runs of the same task from one suite
+cohort — `scripts/run-suite.mjs` writes what binds them, and `prepare` refuses
+a pair it cannot bind. The rater gets four frames — A's first and last, then
+B's — and answers A, B or same, with slight or clear as the margin.
 `record --compare` writes `frame-comparison.json` with a signed delta in rating
 points (A minus B: `same` 0, `slight` 3, `clear` 10). The magnitudes are the
 skill's convention, not the rater's, so the number means the same everywhere.
 
 A is the run whose adapter is on trial and B the reference; the record names
-both adapters. A comparison carries no success rule — it says which is better,
-not whether either succeeded — so `verify` refusal does not apply to it.
+both adapters and both identity hashes. A comparison carries no success rule —
+it says which is better, not whether either succeeded — so `verify` refusal
+does not apply to it.
 
-Put the candidate first. The file lands in A's run, and the app reads it there
-when the trainer collects that run, adding the delta to the candidate's record:
-`candidateEvaluationRuns` such pairs decide the promotion margin.
+Put the candidate first. Recording with `AGENT_BROWSER_PROMOTION_DATA_DIR`
+pointing at the trainer's own root writes a versioned import into
+`adapters/evaluation-imports/`; the run directory lives in the isolated root
+and the trainer never trains from it. Each comparison is imported once, and
+`candidateEvaluationRuns` accepted pairs decide the promotion margin. README's
+"A paired evaluation" section holds the whole campaign.
 
 ## What the number means
 

@@ -20,6 +20,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  buildRunIdentity,
   connectCDP,
   currentRun,
   dataRoot,
@@ -28,11 +29,13 @@ import {
   environmentDir,
   fileURLFor,
   installTrace,
+  newAttemptID,
   parseArgs,
   setCurrentRun,
   siteDir,
   sleep,
   waitForPageTarget,
+  writeImmutableJSON,
   writeJSON,
 } from "../.agents/skills/agent-browser-test/scripts/lib.mjs";
 
@@ -131,6 +134,7 @@ async function start() {
     off();
     const runDir = state.trajectoryDirectory ?? "";
     const meta = {
+      attemptID: newAttemptID(),
       name,
       site,
       url: runURL,
@@ -248,6 +252,7 @@ async function finish() {
       (browserLog.length ? "\n" : "");
     const runDir = state.trajectoryDirectory || runMeta.runDir;
     const record = {
+      schemaVersion: 1,
       name: runMeta.name,
       siteLabel: state.siteLabel ?? runMeta.siteLabel ?? runMeta.name,
       site: runMeta.site,
@@ -269,14 +274,26 @@ async function finish() {
       adapter: state.adapter ?? "base",
       teacher: true,
     };
+    const conversation = JSON.parse(
+      await readFile(join(runDir, "conversation.json"), "utf8")
+    );
+    record.runID = conversation.id;
+    record.attemptID = runMeta.attemptID ?? null;
     await writeJSON(join(runDir, "record.json"), record);
     await writeJSON(join(environmentDir(runMeta.name), "last-run.json"), record);
     await writeFile(join(runDir, "app-log.jsonl"), logText);
-    await setCurrentRun({
+    const completedMeta = {
       ...runMeta,
       runDir,
       recordPath: join(runDir, "record.json"),
+    };
+    const identity = await buildRunIdentity(completedMeta, {
+      split: "teacher",
+      trainingAllowed: true,
+      cohortID: `teacher-${conversation.id}`,
     });
+    await writeImmutableJSON(join(runDir, "run-identity.json"), identity);
+    await setCurrentRun(completedMeta);
     console.log(JSON.stringify({ status: state.status, runDir, finalReply: state.finalReply }, null, 2));
   } finally {
     client.close();

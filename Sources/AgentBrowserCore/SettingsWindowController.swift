@@ -7,6 +7,10 @@ final class SettingsWindowController: NSWindowController {
     private let recentField = NSTextField()
     private let maxTokensField = NSTextField()
     private let cellField = NSTextField()
+    private let turnLimitField = NSTextField()
+    private let actionLimitField = NSTextField()
+    private let batchLimitField = NSTextField()
+    private let taskSecondsField = NSTextField()
     private let trainingCheck = NSButton(checkboxWithTitle: "Enable trainer", target: nil, action: nil)
     private let stepsField = NSTextField()
     private let diskField = NSTextField()
@@ -15,7 +19,7 @@ final class SettingsWindowController: NSWindowController {
 
     convenience init() {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: 380),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 450),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -63,6 +67,23 @@ final class SettingsWindowController: NSWindowController {
         cellField.widthAnchor.constraint(equalToConstant: 48).isActive = true
         row.addArrangedSubview(cellField)
         stack.addArrangedSubview(row)
+
+        let safety = NSStackView()
+        safety.orientation = .horizontal
+        safety.spacing = 12
+        safety.addArrangedSubview(label("Max turns"))
+        turnLimitField.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        safety.addArrangedSubview(turnLimitField)
+        safety.addArrangedSubview(label("Actions"))
+        actionLimitField.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        safety.addArrangedSubview(actionLimitField)
+        safety.addArrangedSubview(label("Batch"))
+        batchLimitField.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        safety.addArrangedSubview(batchLimitField)
+        safety.addArrangedSubview(label("Seconds"))
+        taskSecondsField.widthAnchor.constraint(equalToConstant: 70).isActive = true
+        safety.addArrangedSubview(taskSecondsField)
+        stack.addArrangedSubview(safety)
 
         trainingCheck.target = self
         trainingCheck.action = #selector(trainingToggled)
@@ -123,6 +144,10 @@ final class SettingsWindowController: NSWindowController {
         maxTokensField.integerValue = settings.maxTokens
             ?? ModelRuntime.Configuration.defaultMaxTokens
         cellField.integerValue = settings.cellSizePoints
+        turnLimitField.integerValue = settings.maxTaskTurns
+        actionLimitField.integerValue = settings.maxTaskActions
+        batchLimitField.integerValue = settings.maxActionsPerBatch
+        taskSecondsField.integerValue = settings.maxTaskSeconds
         trainingCheck.state = settings.trainingEnabled ? .on : .off
         stepsField.integerValue = settings.maxTrainingSteps
         diskField.integerValue = settings.maxDataDirectoryMegabytes
@@ -146,6 +171,13 @@ final class SettingsWindowController: NSWindowController {
         settings.recentCaptures = max(1, min(8, recentField.integerValue))
         settings.maxTokens = max(256, min(32_768, maxTokensField.integerValue))
         settings.cellSizePoints = max(32, min(160, cellField.integerValue))
+        settings.maxTaskTurns = max(1, turnLimitField.integerValue)
+        settings.maxTaskActions = max(1, actionLimitField.integerValue)
+        settings.maxActionsPerBatch = max(
+            1,
+            min(batchLimitField.integerValue, settings.maxTaskActions)
+        )
+        settings.maxTaskSeconds = max(1, taskSecondsField.integerValue)
         settings.trainingEnabled = trainingCheck.state == .on
         settings.maxTrainingSteps = max(0, stepsField.integerValue)
         settings.maxDataDirectoryMegabytes = max(128, diskField.integerValue)

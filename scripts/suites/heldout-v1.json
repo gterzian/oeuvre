@@ -1,19 +1,68 @@
 {
   "name": "heldout-v1",
+  "cohort": "test",
   "runs": 3,
   "timeout": 240,
   "tasks": [
     {
-      "environment": "hello-hedy",
+      "id": "hello-form-consent",
+      "family": "checkbox-form",
+      "environment": "heldout-hello-hedy",
       "source": "examples/hello",
       "name": "Hedy",
-      "task": "Enter Hedy in the name field, check the agreement, then submit."
+      "task": "Greet Hedy after accepting the agreement."
     },
     {
-      "environment": "hello-ruth",
-      "source": "examples/hello",
-      "name": "Ruth",
-      "task": "Put Ruth in the name field, tick the box beside it, and send the form."
+      "id": "login-two-fields",
+      "family": "credential-form",
+      "environment": "heldout-login-alice",
+      "source": "examples/login",
+      "task": "Sign Alice in; her password is wonderland.",
+      "test": {
+        "threshold": 0.8,
+        "checks": [
+          {
+            "id": "signed-in-as-alice",
+            "kind": "entry",
+            "name": "signed_in",
+            "data": { "user": "Alice", "ok": true },
+            "required": true,
+            "weight": 3
+          },
+          {
+            "id": "short-run",
+            "kind": "budget",
+            "maxSteps": 10,
+            "weight": 1
+          }
+        ]
+      }
+    },
+    {
+      "id": "search-query-result",
+      "family": "search",
+      "environment": "heldout-search-dune",
+      "source": "examples/search",
+      "task": "Find the library's Dune result.",
+      "test": {
+        "threshold": 0.8,
+        "checks": [
+          {
+            "id": "searched-for-dune",
+            "kind": "entry",
+            "name": "searched",
+            "data": { "query": "Dune", "count": 1 },
+            "required": true,
+            "weight": 3
+          },
+          {
+            "id": "short-run",
+            "kind": "budget",
+            "maxSteps": 8,
+            "weight": 1
+          }
+        ]
+      }
     }
   ]
 }

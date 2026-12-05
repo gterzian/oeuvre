@@ -113,8 +113,8 @@ keep only toggles that serve ongoing diagnosis (`AGENT_BROWSER_GRID`,
   agent-browser-test skill.
 - A task that changed formal-web ends with the change committed and pushed in
   the formal-web repository and `formal-web.pin` moved to the pushed commit.
-  While the clone is local, `patches/formal-web.patch` carries the embedder
-  changes so a fresh clone reproduces the build.
+  The harness builds only from a clean checkout at that pin, and fresh checkouts
+  need no separate patch.
 - Read the AppKit embedder before adding to the binding. The embedding API is
   asynchronous and message-passing; do not add blocking waits or shared
   mutable state to the Rust side.

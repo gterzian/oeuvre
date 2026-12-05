@@ -189,15 +189,14 @@ when a required check fails.
 
 ## CDP control endpoint
 
-The endpoint starts only when `--cdp-port` is passed. The agent tab is a page
-target. The standard `Page`, `Runtime`, `Input`, `DOM` and `Accessibility`
-methods operate on it through the automation host. The added `Agent` domain
-offers `startTask`, `act`, `finishTask`, `sendMessage`, `stopTask` and
-`getState`, and emits `stepAdded` and `taskFinished`. `startTask` takes
+The endpoint starts only when `--cdp-port` is passed. The custom `Agent`
+domain requires the per-process token written to `cdp-auth.json`; its methods
+and events are unavailable to an unauthenticated caller. Standard `Page`,
+`Runtime`, `Input`, `DOM` and `Accessibility` capabilities are disabled by
+default and enabled explicitly for trusted test automation. Navigation is
+limited to configured file roots and network origins. `startTask` takes
 `teacher`, which opens the task without the model loop, and `adapter`, which
-pins the adapter for the run so one task can be run once per adapter and the
-two runs compared. The prompt command uses this domain over the same connection
-as the standard methods.
+pins the adapter for the run.
 
 ## Local model and fine-tuning loop
 
@@ -242,11 +241,12 @@ That answer is written as a signed delta in rating points, the magnitudes fixed
 by the skill and not by the rater. It is the shape a promotion margin wants,
 because a free 0-100 clusters near the top and cannot separate two good runs.
 A task is run once per adapter — `Agent.startTask` takes a pinned adapter for
-that — and the delta lands in the candidate's run, where the trainer reads it
-when it collects the run. Promotion then takes its margin from the
-comparisons: the candidate still has to succeed on its own ratings, and the
-mean delta over `candidateEvaluationRuns` pairs has to clear `candidateMargin`.
-Without pairs the rating means decide, so an old-style evaluation still works.
+that — in a separate trainer-isolated evaluation root. The comparison binds
+both run identities and their common cohort. Recording it with
+`AGENT_BROWSER_PROMOTION_DATA_DIR` writes a versioned import into the active
+trainer's store; the store validates every hash before counting the pair. The
+mean delta over `candidateEvaluationRuns` pairs must clear `candidateMargin`,
+and both runs' required checks determine success evidence.
 
 A trajectory is the complete record of a run: system prompt, messages, tool
 calls, results, captures, the web app log, task, seed, site label, adapter and
@@ -275,9 +275,9 @@ step; that text is the reasoning half of the example. A teacher conversation is
 marked `teacher`, so its rating supplies examples without moving the
 active/candidate comparison.
 
-The trainer watches the trajectories directory. It takes steps on the base
-model the loop has loaded, holds optimizer state only while training, and
-yields after the current step when a task starts. A session starts when at
+The trainer watches the trajectories directory. It freezes each admitted
+example and its capture bytes before taking the first step, and yields after
+the current step when a task starts. A session starts when at
 least `trainingSessionExamples` new examples exist, trains them
 `trainingPasses` times — one optimizer update per example per pass — and
 records them as consumed, so a session revisits its own set and an earlier set
@@ -300,16 +300,13 @@ graph per position, so a 181-token turn became thousands of Metal command
 buffers and the step was bound by submission rather than by the GPU. On the
 fixture (one real turn repeated, 4 examples three times each) the batched turn
 took a 4B session from 313.6 s to 183.9 s, from a 7.6 GB to a 4.8 GB peak, and
-from one core in the Metal submit path to about 45% CPU. LoRA weights are written every
-`checkpointEverySteps` steps and once more at the last completed step. Each
-checkpoint is one file: the weights carry the
-step they hold, the running loss sum and the example count in their
-safetensors metadata, and the file is written beside the checkpoint and moved
-over it, so an interrupted save leaves the previous checkpoint intact. Beside
-it, `session.json` records the runs the session's examples came from, so a
-session that crashes or yields to a task resumes from its last checkpoint on
-the next start or when no task runs, and the examples before that step are
-not offered again. A step is one blocking GPU call, so cancellation is
+from one core in the Metal submit path to about 45% CPU. LoRA weights are
+written every `checkpointEverySteps` steps and once more at the last completed
+step. `adapters.safetensors` is the serving checkpoint;
+`training-checkpoint.safetensors` carries the same weights, Adam moments and
+MLX random state. Both are replaced atomically. `session.json` names the frozen
+dataset hash, seed and learning rate, so resume validates the exact inputs and
+restores the optimizer before continuing. A step is one blocking GPU call, so cancellation is
 observed at the next step boundary; quitting waits briefly for that boundary,
 and when it does not arrive the process leaves without running MLX's static
 destructors, because releasing the Metal device under a step in flight crashes
@@ -408,16 +405,13 @@ step critic, final rater; what is missing is the goal-only task generator and
 the curriculum that introduces it.
 
 When a task starts, the app assigns the active adapter or, with a set
-probability, the candidate. A candidate run on a site it never trained on is
-an evaluation run. The app promotes the candidate when it has enough evaluation
-runs, when its mean rating is at least a success (50), when it beats the active
-adapter by `candidateMargin`, which is a share of the 0-100 scale (0.05 is five
-points), and when no run scored 0. Where paired comparisons exist, that margin
-is decided by them rather than by the rating means: a preference is the only
-signal that can separate two runs that both succeed, and a rating mean over a
-handful of runs cannot. A pair still being collected neither promotes nor
-discards. Otherwise it discards the
-candidate. The adapter store keeps every promoted adapter and its manifest.
+probability, the candidate for development experience. Those runs may supply
+successful trajectories, but they do not promote the candidate. Promotion
+accepts only pinned, trainer-isolated test runs imported as immutable pairs.
+The candidate must have at least `candidateEvaluationRuns` successful
+evidential runs, no zero, and a paired mean preference at least
+`candidateMargin` in its favour. A partial set of pairs neither promotes nor
+discards it. The adapter store keeps every promoted adapter and its manifest.
 
 The trainer's budget is a maximum number of steps, a maximum data-directory
 size and a maximum number of consecutive discards. The progress view shows the
@@ -442,7 +436,9 @@ The data directory holds `environments/<name>/` (site, `test.json`, tasks and
 a copy of the site at run time),
 `trajectories/<run>/` (conversation, captures, app log, task, seed, site
 label, adapter and rating), `adapters/<id>/` (manifest and checkpoints), and
-`journal.md` (the coding agent's rounds and next plan). The data directory is
+`journal.md` (the coding agent's rounds and next plan). Evaluation uses a
+separate data root with `evaluation-runs/` and `evaluation-cohorts/` markers;
+the runner refuses the trainer's primary root. The data directory is
 `.data/` in the repository for development and training runs, and
 `~/Library/Application Support/agent-browser/` when the app runs with neither
 a `--data-dir` argument nor `AGENT_BROWSER_DATA_DIR`.
@@ -461,8 +457,9 @@ capabilities: the composition kind travels with composed layers; the CDP server
 lets the embedder register a domain and emit events on it; the `Input` domain
 delivers key and text events; `Runtime.callFunctionOn`, `DOM.getBoxModel` and
 `DOM.getContentQuads` answer; pointer down/up produce a trusted DOM click.
-`patches/formal-web.patch` carries these changes until the pin moves to the
-pushed formal-web commit.
+`formal-web.pin` names the pushed formal-web revision that carries these
+changes; a build uses a clean checkout at that revision without an additional
+patch.
 
 ## Open questions
 

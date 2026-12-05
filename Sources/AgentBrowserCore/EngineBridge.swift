@@ -17,6 +17,7 @@ final class EngineBridge: @unchecked Sendable {
     private var currentTitle: String = ""
     private var webviewID: String?
     private var destroyed = false
+    private var navigationScope: BrowserNavigationScope?
 
     /// Raised when the user agent reports a queued update without a rendering
     /// opportunity. The capture service uses it to know when a `wait` until
@@ -104,6 +105,17 @@ final class EngineBridge: @unchecked Sendable {
 
     var webview: String? {
         lock.withLock { webviewID }
+    }
+
+    func setNavigationScope(_ scope: BrowserNavigationScope?) {
+        lock.withLock { navigationScope = scope }
+    }
+
+    fileprivate func allowsNavigation(_ url: String) -> Bool {
+        lock.withLock {
+            guard let navigationScope else { return true }
+            return navigationScope.allows(url)
+        }
     }
 
     @discardableResult
@@ -320,7 +332,14 @@ private func engineNavigationRequested(
     _ context: UnsafeMutableRawPointer?,
     _ webview: UnsafePointer<CChar>?,
     _ text: UnsafePointer<CChar>?
-) {}
+) -> Bool {
+    let url = string(from: text)
+    let allowed = bridge()?.allowsNavigation(url) ?? false
+    if !allowed {
+        AgentLog.write("page navigation rejected by active task scope url=\(url)")
+    }
+    return allowed
+}
 
 private func engineNavigationCompleted(
     _ context: UnsafeMutableRawPointer?,

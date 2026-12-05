@@ -1,0 +1,23 @@
+# Tests
+
+Two suites, both runnable without a browser, a model or a data directory. They
+check the contracts the loop and the trainer depend on, not a run's outcome; the
+end-to-end checks are the skills in `.agents/skills/`.
+
+- `AgentBrowserModelTrainingTests/` is the Swift test target declared in
+  `Package.swift`. `BrowserContractTests.swift` covers the pointer, grid,
+  navigation scope, budget and adapter contracts; `TrainingTests.swift` covers
+  dataset hashing, training target boundaries, and the Adam and MLX random state
+  a resume restores.
+- `TrainingEvaluationTests.mjs` covers the script side with the Node test
+  runner: canonical hashing, pair and cohort binding, the held-out suite's task
+  families, and the suite runner's refusal of the trainer's primary root.
+
+```bash
+swift test --disable-automatic-resolution
+node --test Tests/TrainingEvaluationTests.mjs
+```
+
+The Swift suite links `Engine/target/release/libagent_browser_engine.a`, so
+`scripts/setup.sh` has to have built the binding first. Add `--disable-sandbox`
+when the tests run inside another sandbox, where SwiftPM cannot apply its own.

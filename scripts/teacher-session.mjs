@@ -11,8 +11,7 @@
 //   scripts/teacher-session.mjs [--count N] [--start-index N]
 
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { dataRoot } from "../.agents/skills/agent-browser-test/scripts/lib.mjs";
@@ -112,7 +111,8 @@ function environmentFor(name) {
   return environment;
 }
 
-const scratch = mkdtempSync(join(tmpdir(), "teacher-session-"));
+const scratch = join(dataRoot, "scratch", `teacher-session-${Date.now()}-${process.pid}`);
+mkdirSync(scratch, { recursive: true });
 // The pointer survives between runs and the previous run left it in A5. Each
 // run below ends in the same cell, so every run starts there.
 let initialCell = "A5";

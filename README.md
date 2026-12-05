@@ -7,9 +7,12 @@ engine, and MLX Swift runs Qwen3.5-2B-6bit on the Mac.
 
 ## Build
 
-The repository expects the formal-web clone beside it (`../formal-web`) and
-the model snapshots in `../Models/`. `scripts/setup.sh` accepts that layout or
-clones formal-web at `formal-web.pin` and applies `patches/formal-web.patch`.
+The repository expects a clean formal-web clone at `formal-web/`; it may be a
+symlink to a shared development checkout. `scripts/setup.sh` clones it when
+missing and requires the checked-out revision to match `formal-web.pin`. Set
+`AGENT_BROWSER_ALLOW_UNPINNED_FORMAL_WEB=1` only for an intentional development
+build against another revision. The model snapshot layout defaults to
+`../Models/`.
 
 ```bash
 scripts/setup.sh
@@ -21,6 +24,12 @@ The app needs `AGENT_BROWSER_MODEL` (a local snapshot directory) and
 `AGENT_BROWSER_EXTENSIONS` (the directory holding `formal-web-content`,
 `formal-web-net` and `formal-web-graphics`) when it runs outside the bundle.
 `scripts/run-app.sh` fills both for the development layout.
+
+`build-app.sh` signs the bundle first and then writes
+`dist/agent-browser-build.json`: the formal-web revision, whether that checkout
+was clean, the app binary and binding library hashes, and one hash per helper
+executable. It fails when a required helper is missing, so the bundle never
+ships an incomplete engine.
 
 MLX's Metal kernels are compiled as part of the build by the toolchain the
 OS mounts under `/var/run/com.apple.security.cryptexd/mnt/`. A mount gets a new
@@ -35,7 +44,14 @@ The coding agent uses the `agent-browser-test` skill in
 `.agents/skills/agent-browser-test/`. It writes a web app in the data
 directory, launches it, prompts the browser agent, verifies the app's log and
 rates the run. The CDP endpoint is off unless `--cdp-port` is passed; the test
-skill starts a launch with it on.
+skill starts a launch with it on. The custom `Agent` domain requires a
+per-process token from `cdp-auth.json`; broad standard CDP access is disabled
+unless the trusted test launcher supplies `--cdp-full-access`. A task binds a
+navigation scope at start: file pages must stay under the data directory's
+`environments/` (plus any `AGENT_BROWSER_ALLOWED_FILE_ROOTS` entries) and the
+starting page's own directory, and network pages must match an origin from
+`AGENT_BROWSER_ALLOWED_ORIGINS`. A navigation outside that scope is refused and
+the task keeps its original scope.
 
 The `agent-browser-rate` skill in `.agents/skills/agent-browser-rate/` rates a
 finished run from its task and its first and last captures, in a fresh context
@@ -49,12 +65,17 @@ before the batch, the page's result line, and the capture after. It writes
 `step-reviews.json`, marking a missed turn `train: false` so the correction
 that follows is the example and the miss stays only as context.
 
-`scripts/run-suite.mjs` runs a suite for one adapter and writes a pass-rate
-report. It installs each task's source, launches and prompts it, verifies every
-run, and never rates a run, so a held-out suite stays out of the training pool.
-The suite files are in `scripts/suites/`.
+`scripts/run-suite.mjs` runs one adapter in an explicit, trainer-isolated data
+root and writes a hash-bound pass-rate report. It installs each task's source,
+launches and prompts fresh attempts, verifies every completed run, and never
+rates a run. The suite files are in `scripts/suites/`.
 
-The design document is `DESIGN.md`. The data directory is `.data/` in this
+The design document is `DESIGN.md`. The unit suites are in `Tests/`: run
+`swift test --disable-automatic-resolution` and
+`node --test Tests/TrainingEvaluationTests.mjs`. Neither needs a browser, a
+model or a data directory; `Tests/README.md` says what each one covers.
+
+The data directory is `.data/` in this
 repository: git-ignored, holding environments, trajectories, adapters and the
 app log. `scripts/run-app.sh` and `scripts/run-app-test.sh` point the app at
 it, and the test skill defaults to it. The app falls back to
@@ -138,6 +159,11 @@ costs a second generation on top of the first. A turn that may generate 8192
 tokens takes up to about 110 s at the 4-bit snapshot's 77/s, so a task timeout
 has to cover two of them.
 
+Tasks also have persistent turn, action, batch, elapsed-time and repeated-state
+budgets. They are exposed in Settings and stop a model that repeats a batch or
+continues past the configured scope; `verify`'s `budget` check remains a score
+signal rather than the safety boundary.
+
 Measured on run `20261129-142446-hello-786C86` (12 turns): `reused=true` on the
 turns whose window only grew, yet `cached=0` throughout, with `prompt` climbing
 2297 → 5058 and `first` 10.6 s → 22.5 s. Session reuse is in place and the
@@ -161,13 +187,14 @@ git-ignored, so neither the weights nor the runs reach the repository.
 
 | file | holds |
 | --- | --- |
-| `.data/adapters/<id>/adapters.safetensors` | the LoRA weights, with the step they hold in their safetensors metadata |
-| `.data/adapters/<id>/checkpoint.json` | `{"step": N}` for adapters written before the step moved into the weights |
-| `.data/adapters/<id>/session.json` | the runs an unfinished session trains on, so it resumes |
+| `.data/adapters/<id>/adapters.safetensors` | the serving LoRA weights and their training step |
+| `.data/adapters/<id>/training-checkpoint.safetensors` | serving weights plus Adam and RNG state for an exact resume |
+| `.data/adapters/<id>/dataset/` | immutable frozen examples and capture bytes for the session |
+| `.data/adapters/<id>/session.json` | the dataset hash, step shape, seed and optimizer settings used to resume |
 | `.data/adapters/<id>/adapter_config.json` | fine-tune type, layers, rank, scale |
 | `.data/adapters/<id>/manifest.json` | base model, parent, hyperparameters, status |
 | `.data/adapters/state.json` | active and candidate adapter, ratings, preferences, step budget |
-| `.data/adapters/experience.json` | trajectories already turned into examples |
+| `.data/adapters/experience.json` | versioned discovered, eligible, extracted, consumed and rejected records |
 
 A run directory carries the evidence its rating is made from:
 
@@ -181,6 +208,7 @@ A run directory carries the evidence its rating is made from:
 | `trajectories/<run>/rating.json` | the judged 0-100, the reason, and the check score it was made beside |
 | `trajectories/<run>/frame-rating.json` | the blind 0-100 from the task and the first and last capture |
 | `trajectories/<run>/frame-comparison.json` | the preference between this run and another of the same task, as a signed delta |
+| `trajectories/<run>/run-identity.json` | immutable task, environment, adapter and source hashes |
 
 Training is off unless `trainingEnabled` is true in the data directory's
 `settings.json` or the app is started with `--training`. A session starts when
@@ -192,9 +220,18 @@ when it is absent the session uses `1e-5`, and the manifest records the value
 the session actually used. The per-step log line carries both the running mean
 `loss=` and that step's `step_loss=`.
 
+Examples are frozen before a session starts. A stable SHA-256 identifies the
+ordered full example content, source rating/review versions, capture bytes,
+model configuration, image dimension and tool schemas. `trainingBatchSize`
+must remain `1`; another value disables the trainer with an explicit error
+until real batch-gradient accumulation is implemented. Checkpoints preserve
+Adam moments and MLX random state, and resume validates the exact dataset hash,
+seed and learning rate before updating weights.
+
 Two sources feed a session. A teacher run bootstraps the environment and its
 rating never moves the candidate comparison. A model run that the coding agent
-rates at 50 or higher is collected the same way and does move it. Within a
+rates at 50 or higher is collected the same way, but promotion now comes only
+from isolated test runs. Within a
 run, `step-reviews.json` selects the assistant turns that are targets; a miss
 the critic marks `train: false` is context for the correction that follows.
 Dropping the teacher set therefore removes the bootstrap, not the
@@ -351,33 +388,37 @@ uses it while `candidateAssignmentProbability` is above zero.
 
 #### A paired evaluation
 
-A candidate is judged by preference where a preference exists: run one task
-once per adapter, then ask which run shows the task done better.
+A candidate is judged only by trainer-isolated test runs. The evaluation data
+directory must be separate from the trainer's root; `run-suite.mjs` enforces
+that split, writes a cohort marker and binds every result to a fresh run,
+environment and adapter hash. Run the same suite once for the baseline and once
+for the candidate with a shared `--cohort-id`. The candidate adapter directory
+must be copied unchanged into the isolated evaluation data root.
 
 ```bash
-.agents/skills/agent-browser-test/scripts/launch hello
-.agents/skills/agent-browser-test/scripts/prompt "<task>" --timeout 300 --adapter <active id>
-.agents/skills/agent-browser-test/scripts/verify hello
-.agents/skills/agent-browser-test/scripts/rate 100 "Every check passed."
-ACTIVE_RUN=$(node -e 'console.log(require("./.data/current-run.json").runDir)')
+EVAL_ROOT="$PWD/.data/evaluation-v1"
+COHORT="$(node -e 'console.log(require("node:crypto").randomUUID())')"
+AGENT_BROWSER_DATA_DIR="$EVAL_ROOT" \
+  node scripts/run-suite.mjs scripts/suites/heldout-v1.json \
+  --adapter base --cohort-id "$COHORT" --suite-run-id baseline
+AGENT_BROWSER_DATA_DIR="$EVAL_ROOT" \
+  node scripts/run-suite.mjs scripts/suites/heldout-v1.json \
+  --adapter <candidate id> --cohort-id "$COHORT" --suite-run-id candidate
 
-.agents/skills/agent-browser-test/scripts/launch hello          # a fresh page
-.agents/skills/agent-browser-test/scripts/prompt "<task>" --timeout 300 --adapter <candidate id>
-.agents/skills/agent-browser-test/scripts/verify hello
-.agents/skills/agent-browser-test/scripts/rate 100 "Every check passed."
-CANDIDATE_RUN=$(node -e 'console.log(require("./.data/current-run.json").runDir)')
-
-node .agents/skills/agent-browser-rate/scripts/prepare "$CANDIDATE_RUN" --compare "$ACTIVE_RUN"
+# Choose two bound runs of the same task from the reports.
+node .agents/skills/agent-browser-rate/scripts/prepare \
+  "$CANDIDATE_RUN" --compare "$ACTIVE_RUN"
 # run the command it prints, then
-node .agents/skills/agent-browser-rate/scripts/record <answer file> --run "$CANDIDATE_RUN" --compare
+AGENT_BROWSER_PROMOTION_DATA_DIR="$PWD/.data" \
+  node .agents/skills/agent-browser-rate/scripts/record \
+  <answer file> --run "$CANDIDATE_RUN" --compare
 ```
 
-The candidate goes first because the comparison is written into its run, where
-the trainer reads it when it collects that run. The preference then replaces
-the rating-mean comparison: with `candidateEvaluationRuns` pairs averaging at
-least `candidateMargin` in the candidate's favour, and its own ratings at a
-success mean, it becomes the active adapter. Without pairs the rating means
-still decide, so a candidate evaluated the old way is not blocked.
+`AGENT_BROWSER_PROMOTION_DATA_DIR` writes a hashed comparison import into the
+active trainer store. The trainer validates both immutable run identities,
+their cohort and adapter hashes, then counts each candidate success and
+paired delta once. The candidate replaces the active adapter only after the
+required number of pairs and a positive success and preference margin.
 
 #### One run is one sample
 
@@ -444,10 +485,26 @@ So a teacher example has to show the habit, not just the endpoint:
 
 ### Known limits
 
-- Promotion on paired preferences has not run end to end. The code path exists —
-  pinned adapters, `frame-comparison.json`, the margin from the mean delta — but
-  no candidate has been evaluated that way yet, so the first three pairs are its
-  first test. A pair also costs two runs of one task plus their ratings, so
+- The task-local navigation veto has no end-to-end test. The policy rules are
+  unit-tested on both sides of the ABI and the callback now returns a refusal,
+  but no run has started on one site and followed a link into another under
+  the same allowed root. Such a page is the test it needs: the link must be
+  refused, the scope must stay on the starting site, and no observation from
+  the second site may be accepted.
+- The WebSocket listener of the CDP server is not authenticated; the token
+  guards the custom `Agent.*` domain, and broad standard CDP is off unless
+  `--cdp-full-access` is passed. Authenticating the transport itself — token or
+  policy in the server, validated paths, no wildcard origin — is a formal-web
+  change that also moves `formal-web.pin`.
+- Cancellation and recovery, a resumed checkpoint that stops between the
+  resumable and the serving write, a tampered admission, and a multi-frame
+  regional capture are contracts with unit coverage and no reproduced run yet.
+  The receipts, checkpoint state and hashes are in place, so each is a run away
+  rather than a code change.
+- Isolated paired promotion has not run end to end. The code path now binds
+  both runs, the frozen cohort and imported comparison hashes, but this
+  checkout still needs a completed multi-pair candidate evaluation. A pair
+  costs two runs of one task, so
   `candidateEvaluationRuns` pairs is twice that many runs.
 - The training set still comes from the fixed hello page. The agent has seen
   no crowded or misleading layout, and a policy trained here says nothing about
@@ -459,15 +516,10 @@ So a teacher example has to show the habit, not just the endpoint:
 - A recovery run must be paired with a correct run. Filtering the miss out of
   the targets leaves the correction's window starting after the miss, so the
   initial state has no example unless another run supplies it.
-- A session is one pass over the examples, one at a time: 40 examples is 40
-  sequential steps, and no batching.
-- The chat template always appends a generation prompt, so an example that ends
-  with the assistant turn is rendered with `<|im_start|>assistant\n<think>\n`
-  after its last `<|im_end|>\n`. The loss covers those trailing tokens: the
-  example ends by asking for a next turn rather than with the reply.
+- A session updates one example at a time. `trainingBatchSize` values other
+  than 1 are rejected explicitly; real gradient accumulation remains work.
 - A task that starts mid-session stops the trainer at the step boundary; the
-  session stays resumable and continues when no task runs. A session that
-  crashes resumes from its last checkpoint on the next start.
+  session freezes its dataset and resumes with the saved Adam and RNG state.
 - A GPU command-buffer timeout terminates the process inside a training step.
   The checkpoint written before it is what the next start resumes from.
 - A model turn that adds a capture image re-prefills the whole window. The
@@ -494,20 +546,19 @@ So a teacher example has to show the habit, not just the endpoint:
   fails it cannot score a success or supply examples. Paraphrased tasks are in
   the teacher set; an absent-control task is the remaining data work.
 
-- Loading a LoRA adapter on Qwen3.5 aborts the process in the first prefill.
-  MLX dies on `[matmul] Last dimension of first input with shape (1,442,2048)
+- Fused GDN Qwen3.5 projections cannot serve LoRA adapters in this MLX
+  snapshot. Loading one with the fusion enabled previously aborted in the
+  first prefill on `[matmul] Last dimension of first input with shape (1,442,2048)
   must match second to last dimension of second input with shape (1024,8)` — a
   1024-wide thing meets a 2048-wide activation — and the process is gone before
   the first token. The only structural difference from the run that works is
   the Qwen3.5 GDN four-projection fusion: the model fuses `in_proj_qkv`, z, a
   and b into one physical quantized linear at load and keeps them as
   storage-sharing views (`Qwen35.swift`, `FusedQuantizedLinear.swift`), and the
-  adapter replaces those views with `QLoRALinear` wrappers. Which of the two
-  holds the wrong width is not established. Starting the app with
-  `MLX_QWEN_FOUR_GDN=0` leaves the projections unfused and the adapter loads,
-  generates and is recorded in the run's `adapterID`. The fusion is the
-  library's, so the fix belongs in `mlx-swift-lm`; the env var is the harness's
-  workaround until it lands.
+  adapter replaces those views with `QLoRALinear` wrappers. Adapter training
+  and the test skill now fail before model loading unless the process uses
+  `MLX_QWEN_FOUR_GDN=0`; the app and test launcher set the unfused mode
+  explicitly. The library fix still belongs in `mlx-swift-lm`.
 - A 40-example session does not install the call grammar. Both 0.8B snapshots
   were trained on the same hello set — 10 rated teacher runs, 3 passes, 120
   steps — and neither ended with a usable batch shape.
@@ -528,9 +579,9 @@ So a teacher example has to show the habit, not just the endpoint:
   types into it without a caret; the adapter never moves the pointer at all. A
   session this size fits the loss; it does not fit the grammar, and the base
   snapshot keeps more of the call shape than either candidate does.
-- The loop has no step budget of its own: a model that repeats a batch forever
-  keeps running until the person or a task timeout stops it, and `verify`'s
-  `budget` check only scores the run afterwards.
+- The trainer pauses new sessions while a candidate is awaiting isolated
+  evaluation. The import and paired promotion path needs a completed
+  multi-pair campaign before its long-run behavior can be treated as evidence.
 
 ## Status
 

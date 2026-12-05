@@ -14,9 +14,18 @@
 // margin can be read from it. The magnitudes are a convention, fixed here and
 // not by the rater: `same` is 0, `slight` is 3, `clear` is 10.
 
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { currentRun, parseArgs, readJSON } from "../../agent-browser-test/scripts/lib.mjs";
+import {
+  currentRun,
+  parseArgs,
+  fileHash,
+  readJSON,
+  stableHash,
+  validatePairBinding,
+  validateRunIdentity,
+  writeImmutableJSON,
+} from "../../agent-browser-test/scripts/lib.mjs";
 
 const strengths = new Map([
   ["slight", 3],
@@ -78,6 +87,50 @@ if (parsed.options.get("compare")) {
     console.error(`No frame-comparison/task.json in ${runDirectory}; run prepare --compare first.`);
     process.exit(2);
   }
+  const aIdentity = await validateRunIdentity(task.a.run);
+  const bIdentity = await validateRunIdentity(task.b.run);
+  try {
+    validatePairBinding(aIdentity, bIdentity);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exit(2);
+  }
+  if (resolve(task.a.run) !== runDirectory || aIdentity.identityHash !== task.a.identityHash
+    || bIdentity.identityHash !== task.b.identityHash
+  ) {
+    console.error("The comparison staging no longer matches its run records.");
+    process.exit(2);
+  }
+  const cohort = await readJSON(task.cohort.path);
+  if (!cohort) {
+    console.error(`Missing evaluation cohort at ${task.cohort.path}`);
+    process.exit(2);
+  }
+  const { cohortHash, ...cohortBody } = cohort;
+  if (cohortHash !== stableHash(cohortBody) || cohortHash !== task.cohort.hash) {
+    console.error("The immutable evaluation cohort hash no longer matches.");
+    process.exit(2);
+  }
+  for (const [key, path] of Object.entries(task.frames ?? {})) {
+    if (await fileHash(path) !== task.frameHashes?.[key]) {
+      console.error(`The staged comparison frame ${key} no longer matches its hash.`);
+      process.exit(2);
+    }
+  }
+  const stagingBody = {
+    mode: "comparison",
+    task: task.task,
+    promptVersion: task.promptVersion,
+    dimension: task.dimension,
+    cohortHash,
+    aIdentityHash: aIdentity.identityHash,
+    bIdentityHash: bIdentity.identityHash,
+    frameHashes: task.frameHashes,
+  };
+  if (task.stagingHash !== stableHash(stagingBody)) {
+    console.error("The comparison staging metadata no longer matches its hash.");
+    process.exit(2);
+  }
   const preference = String(answer.preference ?? "").trim();
   if (!["A", "B", "same"].includes(preference)) {
     console.error(`The answer's preference is not A, B or same: ${JSON.stringify(answer.preference)}`);
@@ -93,6 +146,8 @@ if (parsed.options.get("compare")) {
   const magnitude = strengths.get(strength);
   const delta = preference === "same" ? 0 : preference === "A" ? magnitude : -magnitude;
   const comparison = {
+    schemaVersion: 1,
+    evaluatorKind: "blind-pair",
     preference,
     strength,
     delta,
@@ -101,12 +156,28 @@ if (parsed.options.get("compare")) {
     task: task.task,
     a: task.a,
     b: task.b,
+    cohort: task.cohort,
     rater: { ...task.rater, promptVersion: task.promptVersion, dimension: task.dimension },
   };
-  await writeFile(
+  const versionHash = stableHash(comparison);
+  await writeImmutableJSON(
     join(runDirectory, "frame-comparison.json"),
-    JSON.stringify(comparison, null, 2) + "\n"
+    { ...comparison, versionHash }
   );
+  const promotionRoot = process.env.AGENT_BROWSER_PROMOTION_DATA_DIR;
+  if (promotionRoot) {
+    const imports = join(resolve(promotionRoot), "adapters", "evaluation-imports");
+    await mkdir(imports, { recursive: true });
+    await writeImmutableJSON(
+      join(imports, `${versionHash.slice("sha256:".length)}.json`),
+      {
+        schemaVersion: 1,
+        run: runDirectory,
+        versionHash,
+        importedAt: new Date().toISOString(),
+      }
+    );
+  }
   process.stdout.write(
     `frame comparison: ${preference} (${strength}), delta ${delta >= 0 ? "+" : ""}${delta} for A\n`
   );
@@ -135,6 +206,8 @@ if (verify?.requiredFailed && score >= 50) {
 }
 
 const rating = {
+  schemaVersion: 1,
+  evaluatorKind: "blind-frame",
   score,
   reason,
   ratedAt: new Date().toISOString(),
@@ -151,5 +224,29 @@ const rating = {
       }
     : null,
 };
-await writeFile(join(runDirectory, "frame-rating.json"), JSON.stringify(rating, null, 2) + "\n");
+const identity = await validateRunIdentity(runDirectory);
+for (const [key, path] of Object.entries(task.frames ?? {})) {
+  if (await fileHash(path) !== task.frameHashes?.[key]) {
+    console.error(`The staged frame ${key} no longer matches its hash.`);
+    process.exit(2);
+  }
+}
+const stagingBody = {
+  mode: "score",
+  run: runDirectory,
+  identityHash: identity.identityHash,
+  task: task.task,
+  promptVersion: task.promptVersion,
+  dimension: task.dimension,
+  frameHashes: task.frameHashes,
+};
+if (task.stagingHash !== stableHash(stagingBody)) {
+  console.error("The rating staging metadata no longer matches its hash.");
+  process.exit(2);
+}
+const versionHash = stableHash(rating);
+await writeImmutableJSON(
+  join(runDirectory, "frame-rating.json"),
+  { ...rating, versionHash, identityHash: identity.identityHash, runID: identity.runID }
+);
 process.stdout.write(`frame rating ${score}/100 for ${runDirectory}\n`);

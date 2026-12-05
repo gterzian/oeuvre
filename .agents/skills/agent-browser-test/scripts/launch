@@ -8,6 +8,7 @@ import {
   environmentDir,
   fileURLFor,
   installTrace,
+  newAttemptID,
   parseArgs,
   setCurrentRun,
   siteDir,
@@ -57,6 +58,7 @@ for (let attempt = 0; attempt < 40 && !loaded; attempt += 1) {
 client.close();
 
 const meta = {
+  attemptID: newAttemptID(),
   name,
   site,
   url,
@@ -64,6 +66,9 @@ const meta = {
   launchedAt: new Date().toISOString(),
   appReused: app.reused,
   dataRoot,
+  suiteRunID: process.env.AGENT_BROWSER_SUITE_RUN_ID ?? null,
+  suiteTaskID: process.env.AGENT_BROWSER_SUITE_TASK_ID ?? null,
+  cohortID: process.env.AGENT_BROWSER_EVALUATION_COHORT ?? null,
 };
 await writeJSON(join(environmentDir(name), "last-launch.json"), meta);
 await setCurrentRun(meta);

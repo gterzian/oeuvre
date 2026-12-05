@@ -79,6 +79,8 @@ copies `trace.js` next to the page, and `prompt` reads
    records the check score beside the judgement. A check that fails a run it
    should not is a bug in the check: fix the check and run again rather than
    overrule it by hand. This rating sees the log; `agent-browser-rate` rates
-   the same run from its two captures in a fresh context, blind to it.
+   the same run from its two captures in a fresh context, blind to it. A run
+   made in an isolated evaluation root cannot be rated here at all: it is
+   trainer-isolated evidence and only the blind frames may move its record.
 11. Read the report. Failed checks point to log lines. Change the web app,
     the checks or the agent browser, and run again from launch.

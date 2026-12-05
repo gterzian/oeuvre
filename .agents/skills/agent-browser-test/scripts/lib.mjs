@@ -1,6 +1,13 @@
 import { execFileSync, spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, openSync } from "node:fs";
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  readFile,
+  readdir,
+  writeFile,
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -14,11 +21,16 @@ export const dataRoot = process.env.AGENT_BROWSER_DATA_DIR
 export const environmentsRoot = join(dataRoot, "environments");
 export const trajectoriesRoot = join(dataRoot, "trajectories");
 export const currentFile = join(dataRoot, "current-run.json");
+export const cdpAuthFile = join(dataRoot, "cdp-auth.json");
 export const cdpPort = Number(process.env.AGENT_BROWSER_CDP_PORT ?? 9222);
 export const formalWebSkill = join(repoRoot, "formal-web", ".agents", "skills", "browser-debug", "scripts", "cdp.mjs");
 
 export function environmentDir(name) {
-  return join(environmentsRoot, name);
+  const value = String(name);
+  if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(value)) {
+    throw new Error(`Invalid environment name: ${value}`);
+  }
+  return join(environmentsRoot, value);
 }
 
 export function siteDir(name) {
@@ -38,6 +50,257 @@ export async function writeJSON(path, value) {
   await writeFile(path, JSON.stringify(value, null, 2));
 }
 
+function canonicalValue(value) {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value)
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([key, child]) => [key, canonicalValue(child)])
+    );
+  }
+  return value;
+}
+
+export function canonicalJSON(value) {
+  return JSON.stringify(canonicalValue(value));
+}
+
+export function sha256(value) {
+  const bytes = value instanceof Uint8Array ? value : Buffer.from(String(value), "utf8");
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
+
+export function stableHash(value) {
+  return sha256(canonicalJSON(value));
+}
+
+export async function fileHash(path) {
+  return sha256(await readFile(path));
+}
+
+export async function directoryHash(path) {
+  const hash = createHash("sha256");
+  async function visit(relative) {
+    const absolute = join(path, relative);
+    const entries = (await readdir(absolute, { withFileTypes: true })).sort((left, right) =>
+      left.name.localeCompare(right.name)
+    );
+    for (const entry of entries) {
+      const child = join(relative, entry.name);
+      if (entry.isDirectory()) {
+        await visit(child);
+      } else if (entry.isFile()) {
+        hash.update(child).update("\0").update(await readFile(join(path, child)));
+      }
+    }
+  }
+  await visit("");
+  return `sha256:${hash.digest("hex")}`;
+}
+
+export async function writeImmutableJSON(path, value) {
+  const data = `${JSON.stringify(value, null, 2)}\n`;
+  try {
+    const existing = await readFile(path, "utf8");
+    if (existing !== data) {
+      throw new Error(`Refusing to replace immutable record ${path}`);
+    }
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, data, { flag: "wx" });
+  }
+}
+
+export function newAttemptID() {
+  return randomUUID();
+}
+
+export function pathWithin(parent, child) {
+  return resolve(child) === resolve(parent)
+    || resolve(child).startsWith(`${resolve(parent)}/`);
+}
+
+async function adapterHash(adapter) {
+  if (adapter === "base") return stableHash({ id: "base" });
+  const directory = join(dataRoot, "adapters", adapter);
+  return directoryHash(directory);
+}
+
+async function environmentHash(name) {
+  const directory = environmentDir(name);
+  return stableHash({
+    site: await directoryHash(join(directory, "site")),
+    test: await fileHash(join(directory, "test.json")),
+  });
+}
+
+export async function buildRunIdentity(runMeta, overrides = {}) {
+  if (!runMeta?.runDir) throw new Error("The completed run has no runDir.");
+  const runDirectory = resolve(runMeta.runDir);
+  if (!pathWithin(trajectoriesRoot, runDirectory)) {
+    throw new Error(`Run ${runDirectory} is outside ${trajectoriesRoot}.`);
+  }
+  const record = await readJSON(join(runDirectory, "record.json"));
+  const conversation = await readJSON(join(runDirectory, "conversation.json"));
+  if (!record || !conversation) {
+    throw new Error(`Run ${runDirectory} lacks record.json or conversation.json.`);
+  }
+  const task = String(record.task ?? conversation.task ?? "");
+  const siteLabel = String(
+    record.siteLabel ?? conversation.siteLabel ?? runMeta.siteLabel ?? runMeta.name ?? ""
+  );
+  const adapter = String(conversation.adapterID ?? record.adapter ?? "base");
+  const evaluation = overrides.evaluation
+    ?? process.env.AGENT_BROWSER_EVALUATION === "1";
+  const split = overrides.split ?? (evaluation ? "test" : "development");
+  const cohortID = overrides.cohortID
+    ?? process.env.AGENT_BROWSER_EVALUATION_COHORT
+    ?? (evaluation ? null : `development-${conversation.id}`);
+  if (evaluation && !cohortID) {
+    throw new Error("Evaluation runs require AGENT_BROWSER_EVALUATION_COHORT.");
+  }
+  const identity = {
+    schemaVersion: 1,
+    attemptID: runMeta.attemptID ?? newAttemptID(),
+    runID: conversation.id,
+    runDir: runDirectory,
+    name: runMeta.name,
+    siteLabel,
+    task,
+    taskHash: stableHash({ task, siteLabel }),
+    environmentHash: await environmentHash(runMeta.name),
+    adapter,
+    adapterHash: await adapterHash(adapter),
+    suiteRunID: overrides.suiteRunID ?? process.env.AGENT_BROWSER_SUITE_RUN_ID ?? null,
+    suiteTaskID: overrides.suiteTaskID ?? process.env.AGENT_BROWSER_SUITE_TASK_ID ?? null,
+    cohortID,
+    split,
+    trainingAllowed: overrides.trainingAllowed ?? !evaluation,
+    recordHash: await fileHash(join(runDirectory, "record.json")),
+    conversationHash: await fileHash(join(runDirectory, "conversation.json")),
+  };
+  return { ...identity, identityHash: stableHash(identity) };
+}
+
+export async function validateRunIdentity(
+  runDirectory,
+  expected = {},
+  { requireSuiteCohort = true } = {}
+) {
+  const identity = await readJSON(join(runDirectory, "run-identity.json"));
+  if (!identity) throw new Error(`No run-identity.json in ${runDirectory}`);
+  const { identityHash, ...body } = identity;
+  if (identityHash !== stableHash(body)) {
+    throw new Error(`Identity hash mismatch for ${runDirectory}`);
+  }
+  if (resolve(identity.runDir) !== resolve(runDirectory)) {
+    throw new Error(`Identity run directory mismatch for ${runDirectory}`);
+  }
+  if (!pathWithin(trajectoriesRoot, runDirectory)) {
+    throw new Error(`Identity run is outside ${trajectoriesRoot}: ${runDirectory}`);
+  }
+  const record = await readJSON(join(runDirectory, "record.json"));
+  const conversation = await readJSON(join(runDirectory, "conversation.json"));
+  if (!record || !conversation) throw new Error(`Run ${runDirectory} is incomplete.`);
+  if (identity.recordHash !== await fileHash(join(runDirectory, "record.json"))
+    || identity.conversationHash !== await fileHash(join(runDirectory, "conversation.json"))
+  ) {
+    throw new Error(`Run record hash mismatch for ${runDirectory}`);
+  }
+  if (identity.runID !== conversation.id
+    || identity.task !== record.task
+    || identity.siteLabel !== (record.siteLabel ?? conversation.siteLabel)
+    || identity.adapter !== (conversation.adapterID ?? record.adapter ?? "base")
+    || identity.adapterHash !== await adapterHash(identity.adapter)
+    || identity.taskHash !== stableHash({
+      task: record.task,
+      siteLabel: record.siteLabel ?? conversation.siteLabel,
+    })
+    || identity.environmentHash !== await environmentHash(identity.name)
+  ) {
+    throw new Error(`Run identity no longer matches ${runDirectory}`);
+  }
+  if (identity.split === "test" && requireSuiteCohort) {
+    if (!identity.suiteRunID || !identity.suiteTaskID) {
+      throw new Error(`Test run ${runDirectory} is not bound to a suite task.`);
+    }
+    const suiteCohortPath = join(
+      dataRoot,
+      "evaluation-cohorts",
+      identity.suiteRunID,
+      "evaluation-cohort.json"
+    );
+    const suiteCohort = await readJSON(suiteCohortPath);
+    if (!suiteCohort) {
+      throw new Error(`Test run ${runDirectory} lacks its completed suite cohort.`);
+    }
+    const { cohortHash, ...cohortBody } = suiteCohort;
+    const member = suiteCohort.runs?.some((run) => (
+      run.runID === identity.runID
+      && run.identityHash === identity.identityHash
+      && run.taskID === identity.suiteTaskID
+      && run.taskHash === identity.taskHash
+      && run.environmentHash === identity.environmentHash
+      && run.adapterHash === identity.adapterHash
+    ));
+    if (cohortHash !== stableHash(cohortBody)
+      || suiteCohort.cohortID !== identity.cohortID
+      || suiteCohort.trainingAllowed !== false
+      || suiteCohort.split !== "test"
+      || !member
+    ) {
+      throw new Error(`Test run ${runDirectory} is not in its immutable suite cohort.`);
+    }
+  }
+  for (const [key, value] of Object.entries(expected)) {
+    if (value !== undefined && identity[key] !== value) {
+      throw new Error(`Expected ${key}=${String(value)}, got ${String(identity[key])}`);
+    }
+  }
+  return identity;
+}
+
+export function validatePairBinding(first, second) {
+  if (first.trainingAllowed || second.trainingAllowed || first.split !== "test" || second.split !== "test") {
+    throw new Error("Paired evaluation requires two trainer-isolated test runs.");
+  }
+  if (first.runID === second.runID) throw new Error("A pair cannot compare a run with itself.");
+  if (first.cohortID !== second.cohortID) {
+    throw new Error("The paired runs carry different evaluation cohort IDs.");
+  }
+  if (first.taskHash !== second.taskHash || first.task !== second.task) {
+    throw new Error("The paired runs have different tasks.");
+  }
+  if (first.environmentHash !== second.environmentHash) {
+    throw new Error("The paired runs have different environment hashes.");
+  }
+  if (first.suiteTaskID !== second.suiteTaskID) {
+    throw new Error("The paired runs have different suite task IDs.");
+  }
+  if (first.adapter === second.adapter) {
+    throw new Error("The paired runs must use different adapters.");
+  }
+  return stableHash({
+    cohortID: first.cohortID,
+    a: {
+      runID: first.runID,
+      recordHash: first.recordHash,
+      conversationHash: first.conversationHash,
+      adapterHash: first.adapterHash,
+    },
+    b: {
+      runID: second.runID,
+      recordHash: second.recordHash,
+      conversationHash: second.conversationHash,
+      adapterHash: second.adapterHash,
+    },
+    taskHash: first.taskHash,
+    environmentHash: first.environmentHash,
+  });
+}
+
 export async function currentRun() {
   return await readJSON(currentFile);
 }
@@ -50,6 +313,24 @@ export async function setCurrentRun(value) {
 export async function connectCDP() {
   const module = await import(formalWebSkill);
   const client = await module.connect(cdpPort);
+  const metadata = await readJSON(cdpAuthFile);
+  if (!metadata || metadata.port !== cdpPort || typeof metadata.token !== "string"
+    || metadata.fullAccess !== true
+    || metadata.unfusedGDN !== true
+  ) {
+    client.close();
+    throw new Error(
+      `No valid full-access CDP auth metadata at ${cdpAuthFile}. Launch with --cdp-full-access.`
+    );
+  }
+  const send = client.send.bind(client);
+  client.send = (method, params = {}) =>
+    send(
+      method,
+      method.startsWith("Agent.")
+        ? { ...params, authToken: metadata.token }
+        : params
+    );
   return { ...module, client };
 }
 
@@ -106,7 +387,14 @@ function stopExistingApps() {
 
 export async function ensureApp() {
   if (await waitForCDP(800)) {
-    return { reused: true, process: null };
+    const metadata = await readJSON(cdpAuthFile);
+    if (metadata?.port === cdpPort
+      && typeof metadata.token === "string"
+      && metadata.fullAccess === true
+      && metadata.unfusedGDN === true
+    ) {
+      return { reused: true, process: null };
+    }
   }
   // A stale window without the requested CDP port must not leave two apps
   // running. Stop every known agent-browser binary before starting one.
@@ -137,6 +425,8 @@ export async function ensureApp() {
     const openArgs = [
       "-n", appBundle, "--args",
       "--cdp-port", String(cdpPort),
+      "--cdp-full-access",
+      "--unfused-gdn",
       "--data-dir", dataRoot,
       "--model", model,
     ];
@@ -152,7 +442,13 @@ export async function ensureApp() {
   }
 
   const logFD = openSync(log, "a");
-  const args = ["--cdp-port", String(cdpPort), "--data-dir", dataRoot, "--model", model];
+  const args = [
+    "--cdp-port", String(cdpPort),
+    "--cdp-full-access",
+    "--unfused-gdn",
+    "--data-dir", dataRoot,
+    "--model", model,
+  ];
   if (training) args.push("--training");
   const appEnvironment = { ...process.env };
   const developmentExtensions = join(repoRoot, "formal-web", "target", "release");

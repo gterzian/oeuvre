@@ -68,5 +68,11 @@ let package = Package(
             path: "Sources/AgentBrowser",
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
+        .testTarget(
+            name: "AgentBrowserModelTrainingTests",
+            dependencies: ["AgentBrowserModel", "AgentBrowserCore"],
+            path: "Tests/AgentBrowserModelTrainingTests",
+            swiftSettings: [.swiftLanguageMode(.v6)]
+        ),
     ]
 )

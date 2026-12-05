@@ -27,8 +27,10 @@ use ipc_messages::content::NavigableId;
 use keyboard_types::{Code, Key, Location, Modifiers, NamedKey};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::env;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::os::raw::c_uchar;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -62,6 +64,8 @@ pub struct AbiLayer {
 }
 
 pub type NavigationFn = extern "C" fn(*mut c_void, *const c_char, *const c_char);
+pub type NavigationRequestFn =
+    extern "C" fn(*mut c_void, *const c_char, *const c_char) -> bool;
 pub type WebviewFn = extern "C" fn(*mut c_void, *const c_char, *const c_char);
 pub type FrameFn = extern "C" fn(*mut c_void, *const c_char);
 pub type ScaleFn = extern "C" fn(*mut c_void) -> f32;
@@ -86,7 +90,7 @@ pub type LogFn = extern "C" fn(*mut c_void, i32, *const c_char);
 #[derive(Clone, Copy)]
 pub struct AbiCallbacks {
     pub context: *mut c_void,
-    pub navigation_requested: Option<NavigationFn>,
+    pub navigation_requested: Option<NavigationRequestFn>,
     pub navigation_completed: Option<NavigationFn>,
     pub new_webview: Option<WebviewFn>,
     pub request_next_frame: Option<FrameFn>,
@@ -162,6 +166,7 @@ impl AbiCallbacks {
 struct BindingEmbedder {
     callbacks: AbiCallbacks,
     automation: std::sync::mpsc::Sender<AutomationCommand>,
+    browser_policy: Arc<BrowserPolicy>,
 }
 
 impl Embedder for BindingEmbedder {
@@ -170,14 +175,33 @@ impl Embedder for BindingEmbedder {
         webview_id: WebviewId,
         destination_url: String,
     ) -> Result<(), String> {
+        if !self.browser_policy.allows_navigation(&destination_url) {
+            self.callbacks.log(
+                1,
+                &format!(
+                    "navigation rejected by browser policy: {}",
+                    destination_url
+                ),
+            );
+            return Err(format!(
+                "navigation rejected by browser policy: {}",
+                destination_url
+            ));
+        }
         if let Some(function) = self.callbacks.navigation_requested {
             let Ok(webview) = CString::new(webview_id.0.to_string()) else {
                 return Ok(());
             };
-            let Ok(url) = CString::new(destination_url) else {
+            let Ok(url) = CString::new(destination_url.clone()) else {
                 return Ok(());
             };
-            function(self.callbacks.context, webview.as_ptr(), url.as_ptr());
+            if !function(self.callbacks.context, webview.as_ptr(), url.as_ptr()) {
+                self.callbacks
+                    .log(1, &format!("navigation rejected by task policy: {destination_url}"));
+                return Err(format!(
+                    "navigation rejected by task policy: {destination_url}"
+                ));
+            }
         }
         Ok(())
     }
@@ -386,6 +410,7 @@ struct BindingAutomationHost {
     callbacks: AbiCallbacks,
     webview_id: Option<WebviewId>,
     committed_url: String,
+    browser_policy: Arc<BrowserPolicy>,
 }
 
 impl AutomationHost for BindingAutomationHost {
@@ -406,6 +431,7 @@ impl AutomationHost for BindingAutomationHost {
     }
 
     fn automation_screenshot(&mut self) -> Result<Vec<u8>, String> {
+        self.ensure_standard_cdp("Page.captureScreenshot")?;
         let Some(function) = self.callbacks.screenshot else {
             return Err(String::from("the embedder supplied no screenshot callback"));
         };
@@ -424,10 +450,12 @@ impl AutomationHost for BindingAutomationHost {
     }
 
     fn begin_automation_navigation(&mut self, url: String) -> Result<(), String> {
+        self.ensure_navigation_allowed(&url)?;
         self.provider.navigate(self.webview_id, &url)
     }
 
     fn automation_click(&mut self, x: f32, y: f32) -> Result<(), String> {
+        self.ensure_standard_cdp("Input.dispatchMouseEvent")?;
         let webview_id = self
             .webview_id
             .ok_or_else(|| String::from("no webview"))?;
@@ -441,6 +469,7 @@ impl AutomationHost for BindingAutomationHost {
     }
 
     fn automation_click_element(&mut self, selector: String) -> Result<(), String> {
+        self.ensure_standard_cdp("DOM.clickElement")?;
         let webview_id = self
             .webview_id
             .ok_or_else(|| String::from("no webview"))?;
@@ -454,6 +483,7 @@ impl AutomationHost for BindingAutomationHost {
         delta_x: f32,
         delta_y: f32,
     ) -> Result<(), String> {
+        self.ensure_standard_cdp("Input.dispatchMouseEvent")?;
         let webview_id = self
             .webview_id
             .ok_or_else(|| String::from("no webview"))?;
@@ -482,6 +512,11 @@ impl AutomationHost for BindingAutomationHost {
         source: String,
         timeout: Duration,
     ) -> Result<Value, String> {
+        if !self.browser_policy.allows_script_evaluation(&source) {
+            return Err(self.ensure_standard_cdp("Runtime.evaluate").err().unwrap_or_else(|| {
+                String::from("standard CDP operation rejected by browser policy")
+            }));
+        }
         let webview_id = self
             .webview_id
             .ok_or_else(|| String::from("no webview"))?;
@@ -496,6 +531,7 @@ impl AutomationHost for BindingAutomationHost {
         text: Option<&str>,
         modifiers: u32,
     ) -> Result<(), String> {
+        self.ensure_standard_cdp("Input.dispatchKeyEvent")?;
         let webview_id = self
             .webview_id
             .ok_or_else(|| String::from("no webview"))?;
@@ -532,6 +568,7 @@ impl AutomationHost for BindingAutomationHost {
     }
 
     fn automation_insert_text(&mut self, text: &str) -> Result<(), String> {
+        self.ensure_standard_cdp("Input.insertText")?;
         let webview_id = self
             .webview_id
             .ok_or_else(|| String::from("no webview"))?;
@@ -546,6 +583,198 @@ impl AutomationHost for BindingAutomationHost {
     fn automation_navigation_committed(&mut self, url: String) {
         self.committed_url = url;
     }
+}
+
+impl BindingAutomationHost {
+    fn ensure_navigation_allowed(&self, url: &str) -> Result<(), String> {
+        if self.browser_policy.allows_navigation(url) {
+            return Ok(());
+        }
+        self.callbacks.log(
+            1,
+            &format!("automation navigation rejected by browser policy: {url}"),
+        );
+        Err(format!("navigation rejected by browser policy: {url}"))
+    }
+
+    fn ensure_standard_cdp(&self, operation: &str) -> Result<(), String> {
+        if self.browser_policy.standard_cdp_enabled {
+            return Ok(());
+        }
+        self.callbacks.log(
+            1,
+            &format!(
+                "standard CDP operation rejected by browser policy: {operation}"
+            ),
+        );
+        Err(format!(
+            "standard CDP operation {operation} is disabled; set AGENT_BROWSER_CDP_FULL_ACCESS=1 to enable it explicitly"
+        ))
+    }
+}
+
+#[derive(Clone)]
+struct BrowserPolicy {
+    allowed_file_roots: Vec<PathBuf>,
+    allowed_origins: Vec<String>,
+    standard_cdp_enabled: bool,
+}
+
+impl BrowserPolicy {
+    fn from_environment() -> Result<Self, String> {
+        let data_root = env::var_os("AGENT_BROWSER_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(".data")
+            });
+        let mut allowed_file_roots = vec![data_root.join("environments")];
+        if let Ok(extra) = env::var("AGENT_BROWSER_ALLOWED_FILE_ROOTS") {
+            allowed_file_roots.extend(
+                extra
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|root| !root.is_empty())
+                    .map(PathBuf::from),
+            );
+        }
+        let configured_origins = env::var("AGENT_BROWSER_ALLOWED_ORIGINS").unwrap_or_default();
+        let origin_values = configured_origins
+            .split(',')
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+            .collect::<Vec<_>>();
+        let mut allowed_origins = Vec::with_capacity(origin_values.len());
+        for origin in origin_values {
+            let Some(parsed) = network_origin(origin) else {
+                return Err(format!(
+                    "AGENT_BROWSER_ALLOWED_ORIGINS contains invalid origin {origin}"
+                ));
+            };
+            if origin.ends_with('/') {
+                let without_slash = origin.trim_end_matches('/');
+                if network_origin(without_slash) != Some(parsed.clone()) {
+                    return Err(format!(
+                        "AGENT_BROWSER_ALLOWED_ORIGINS contains invalid origin {origin}"
+                    ));
+                }
+            } else if origin != parsed {
+                return Err(format!(
+                    "AGENT_BROWSER_ALLOWED_ORIGINS contains invalid origin {origin}"
+                ));
+            }
+            allowed_origins.push(parsed);
+        }
+        let full_access = match env::var("AGENT_BROWSER_CDP_FULL_ACCESS") {
+            Ok(value) if value == "0" || value.is_empty() => false,
+            Ok(value) if value == "1" => true,
+            Ok(value) => {
+                return Err(format!(
+                    "AGENT_BROWSER_CDP_FULL_ACCESS must be 0 or 1, got {value}"
+                ));
+            }
+            Err(_) => false,
+        };
+        Ok(Self::new(
+            allowed_file_roots,
+            allowed_origins,
+            full_access,
+        ))
+    }
+
+    fn new(
+        allowed_file_roots: Vec<PathBuf>,
+        allowed_origins: Vec<String>,
+        standard_cdp_enabled: bool,
+    ) -> Self {
+        Self {
+            allowed_file_roots: allowed_file_roots
+                .into_iter()
+                .map(normalize_path)
+                .collect(),
+            allowed_origins: allowed_origins
+                .into_iter()
+                .filter_map(|origin| network_origin(&origin))
+                .collect(),
+            standard_cdp_enabled,
+        }
+    }
+
+    fn allows_navigation(&self, url: &str) -> bool {
+        if url == "about:blank" {
+            return true;
+        }
+        if let Some(path) = file_url_path(url) {
+            let path = normalize_path(path);
+            return self
+                .allowed_file_roots
+                .iter()
+                .any(|root| path.starts_with(root));
+        }
+        let Some(origin) = network_origin(url) else {
+            return false;
+        };
+        self.allowed_origins.contains(&origin)
+    }
+
+    fn allows_script_evaluation(&self, source: &str) -> bool {
+        self.standard_cdp_enabled || source == APP_LOG_READ_SCRIPT
+    }
+}
+
+const APP_LOG_READ_SCRIPT: &str = "(() => { const __formalWebCdpValue = (window.__agentBrowserLog || []); const __formalWebCdpObjects = (globalThis.__formalWebCdpObjects || (globalThis.__formalWebCdpObjects = {})); const __formalWebCdpId = 'fwobj-' + (++globalThis.__formalWebCdpObjectCounter); __formalWebCdpObjects[__formalWebCdpId] = __formalWebCdpValue; return { __formalWebCdpValue: __formalWebCdpValue, __formalWebCdpObjectId: __formalWebCdpId }; })()";
+
+fn network_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|value| !value.is_empty())?
+        .to_ascii_lowercase();
+    Some(format!("{scheme}://{authority}"))
+}
+
+fn file_url_path(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let path = path.strip_prefix("localhost").unwrap_or(path);
+    let bytes = path.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = hex_value(bytes[index + 1]);
+            let low = hex_value(bytes[index + 2]);
+            if let (Some(high), Some(low)) = (high, low) {
+                decoded.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    Some(PathBuf::from(String::from_utf8(decoded).ok()?))
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn normalize_path(path: impl AsRef<Path>) -> PathBuf {
+    let path = path.as_ref();
+    path.canonicalize()
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn key_value(key: &str, text: Option<&str>) -> Key {
@@ -652,6 +881,7 @@ pub struct Engine {
     callbacks: AbiCallbacks,
     _cdp_server: Option<CdpServerHandle>,
     runtime: AutomationRuntime,
+    browser_policy: Arc<BrowserPolicy>,
     automation_stop: Arc<AtomicBool>,
     automation_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -683,9 +913,17 @@ pub unsafe extern "C" fn agentbrowser_create(
         ))
     };
     let (automation_sender, automation_receiver) = std::sync::mpsc::channel::<AutomationCommand>();
+    let browser_policy = match BrowserPolicy::from_environment() {
+        Ok(policy) => Arc::new(policy),
+        Err(error) => {
+            callbacks.log(0, &format!("browser policy configuration failed: {error}"));
+            return std::ptr::null_mut();
+        }
+    };
     let embedder = Arc::new(BindingEmbedder {
         callbacks,
         automation: automation_sender.clone(),
+        browser_policy: Arc::clone(&browser_policy),
     });
     let config = EmbedderConfig {
         extensions_directory,
@@ -717,6 +955,7 @@ pub unsafe extern "C" fn agentbrowser_create(
         callbacks,
         webview_id: None,
         committed_url: String::new(),
+        browser_policy: Arc::clone(&browser_policy),
     };
     let automation_thread = match std::thread::Builder::new()
         .name(String::from("agent-browser-automation"))
@@ -745,6 +984,7 @@ pub unsafe extern "C" fn agentbrowser_create(
         }
     };
 
+    let mut automation_thread = Some(automation_thread);
     let cdp_server = if cdp_port != 0 {
         match CdpServerHandle::start(cdp_port, runtime.clone()) {
             Ok(server) => {
@@ -753,7 +993,13 @@ pub unsafe extern "C" fn agentbrowser_create(
             }
             Err(error) => {
                 callbacks.log(0, &format!("failed to start CDP server: {error}"));
-                None
+                automation_stop.store(true, Ordering::SeqCst);
+                if let Some(thread) = automation_thread.take()
+                    && let Err(error) = thread.join()
+                {
+                    callbacks.log(0, &format!("failed to join automation thread: {error:?}"));
+                }
+                return std::ptr::null_mut();
             }
         }
     } else {
@@ -765,8 +1011,9 @@ pub unsafe extern "C" fn agentbrowser_create(
         callbacks,
         _cdp_server: cdp_server,
         runtime,
+        browser_policy,
         automation_stop,
-        automation_thread: Some(automation_thread),
+        automation_thread,
     }))
 }
 
@@ -869,10 +1116,66 @@ pub unsafe extern "C" fn agentbrowser_navigate(
     let Some(webview_id) = webview(engine, webview_pointer) else {
         return false;
     };
+    let url = engine.callbacks.string(url);
+    if !engine.browser_policy.allows_navigation(&url) {
+        engine
+            .callbacks
+            .log(0, &format!("navigation rejected by browser policy: {url}"));
+        return false;
+    }
     engine
         .provider
-        .navigate(Some(webview_id), &engine.callbacks.string(url))
+        .navigate(Some(webview_id), &url)
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BrowserPolicy;
+    use std::{env, fs};
+
+    #[test]
+    fn file_navigation_is_limited_to_explicit_roots() {
+        let root = env::current_dir()
+            .expect("current directory")
+            .join(".browser-policy-test");
+        let site = root.join("site");
+        let outside = root.join("outside");
+        fs::create_dir_all(&site).expect("site directory");
+        fs::create_dir_all(&outside).expect("outside directory");
+        let policy = BrowserPolicy::new(vec![site.clone()], Vec::new(), false);
+
+        assert!(policy.allows_navigation(&format!(
+            "file://{}/index.html",
+            site.display()
+        )));
+        assert!(!policy.allows_navigation(&format!(
+            "file://{}/index.html",
+            outside.display()
+        )));
+        assert!(!policy.allows_navigation("javascript:alert(1)"));
+        fs::remove_dir_all(root).expect("remove policy test directory");
+    }
+
+    #[test]
+    fn network_navigation_requires_an_exact_allowed_origin() {
+        let policy = BrowserPolicy::new(
+            Vec::new(),
+            vec![String::from("https://localhost:8443")],
+            true,
+        );
+        assert!(policy.allows_navigation("https://localhost:8443/page"));
+        assert!(!policy.allows_navigation("https://localhost:8444/page"));
+        assert!(!policy.allows_navigation("https://localhost:8443.evil.test/page"));
+    }
+
+    #[test]
+    fn standard_cdp_is_opt_in() {
+        let policy = BrowserPolicy::new(Vec::new(), Vec::new(), false);
+        assert!(!policy.standard_cdp_enabled);
+        assert!(policy.allows_script_evaluation(super::APP_LOG_READ_SCRIPT));
+        assert!(!policy.allows_script_evaluation("document.cookie"));
+    }
 }
 
 /// Raise one rendering opportunity.

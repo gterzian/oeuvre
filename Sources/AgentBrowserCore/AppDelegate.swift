@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 
 public enum AgentBrowserApplication {
+    @MainActor
     public static func run() {
         let application = NSApplication.shared
         let delegate = AppDelegate()
@@ -11,6 +12,7 @@ public enum AgentBrowserApplication {
     }
 }
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowController: MainWindowController?
     private var settingsController: SettingsWindowController?

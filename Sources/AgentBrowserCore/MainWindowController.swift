@@ -1,9 +1,10 @@
 import AppKit
 
-/// The app's window is deliberately small in scope: the last frame the agent
-/// received, and the session history below it. The coding agent sets tasks and
-/// reads the evaluation; the person only needs to watch the browser session.
+/// The app's window exposes the task, the last frame the agent received, and
+/// the session history. A person can start or stop local work and send a
+/// follow-up without using the automation endpoint.
 final class MainWindowController: NSWindowController {
+    private let taskControls = TaskControlPanel()
     private let tabView = AgentTabView()
     private let debugPanel = DebugPanelView()
     private let divider = NSView()
@@ -70,12 +71,14 @@ final class MainWindowController: NSWindowController {
 
     private func build() {
         guard let content = window?.contentView else { return }
+        taskControls.translatesAutoresizingMaskIntoConstraints = false
         tabView.translatesAutoresizingMaskIntoConstraints = false
         debugPanel.translatesAutoresizingMaskIntoConstraints = false
         divider.translatesAutoresizingMaskIntoConstraints = false
         divider.wantsLayer = true
         divider.layer?.backgroundColor = NSColor.separatorColor.cgColor
 
+        content.addSubview(taskControls)
         content.addSubview(tabView)
         content.addSubview(debugPanel)
         content.addSubview(divider)
@@ -83,9 +86,14 @@ final class MainWindowController: NSWindowController {
         debugHeightConstraint = debugPanel.heightAnchor.constraint(equalToConstant: debugHeight)
         dividerHeightConstraint = divider.heightAnchor.constraint(equalToConstant: 6)
         NSLayoutConstraint.activate([
+            taskControls.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            taskControls.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            taskControls.topAnchor.constraint(equalTo: content.topAnchor),
+            taskControls.heightAnchor.constraint(equalToConstant: 82),
+
             tabView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             tabView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            tabView.topAnchor.constraint(equalTo: content.topAnchor),
+            tabView.topAnchor.constraint(equalTo: taskControls.bottomAnchor),
             tabView.bottomAnchor.constraint(equalTo: divider.topAnchor),
 
             divider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -118,6 +126,21 @@ final class MainWindowController: NSWindowController {
             self?.debugPanel.setAdapter(AgentService.shared.settings.adapterID)
         }
         service.onTrainerUpdate = { _ in }
+        service.onStatus = { [weak self] status, message in
+            self?.taskControls.setStatus(status, message: message)
+        }
+        taskControls.onStart = { task, url in
+            let result = service.startTask(task: task, url: url)
+            if let error = result["error"] as? String {
+                self.taskControls.setError(error)
+            }
+        }
+        taskControls.onSendMessage = { message in
+            service.sendMessage(message)
+        }
+        taskControls.onStop = {
+            service.stopTask()
+        }
         debugPanel.onClear = {
             AgentService.shared.clearDebugView()
         }
@@ -135,6 +158,7 @@ final class MainWindowController: NSWindowController {
         let service = AgentService.shared
         debugPanel.setAdapter(service.settings.adapterID)
         debugPanel.setEntries(service.entries.all)
+        taskControls.setState(service.state())
         showLastFrame()
     }
 
@@ -178,6 +202,131 @@ final class MainWindowController: NSWindowController {
             window?.contentView?.layoutSubtreeIfNeeded()
         default:
             break
+        }
+    }
+
+    private final class TaskControlPanel: NSView, NSTextFieldDelegate {
+        var onStart: ((String, String?) -> Void)?
+        var onStop: (() -> Void)?
+        var onSendMessage: ((String) -> Void)?
+
+        private let taskField = NSTextField()
+        private let urlField = NSTextField()
+        private let messageField = NSTextField()
+        private let startButton = NSButton(title: "Start", target: nil, action: nil)
+        private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
+        private let sendButton = NSButton(title: "Send", target: nil, action: nil)
+        private let statusLabel = NSTextField(labelWithString: "Ready")
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+            layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            build()
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        func setStatus(_ status: TaskStatus, message: String) {
+            statusLabel.stringValue = message.isEmpty ? status.rawValue : message
+            stopButton.isEnabled = status == .running
+            startButton.isEnabled = status != .running
+            sendButton.isEnabled = status == .running
+        }
+
+        func setError(_ message: String) {
+            statusLabel.stringValue = message
+            statusLabel.textColor = .systemRed
+        }
+
+        func setState(_ state: [String: Any]) {
+            if let task = state["task"] as? String, !task.isEmpty {
+                taskField.stringValue = task
+            }
+            let statusText = state["status"] as? String ?? "stopped"
+            statusLabel.stringValue = statusText
+            let running = statusText == TaskStatus.running.rawValue
+            stopButton.isEnabled = running
+            sendButton.isEnabled = running
+            startButton.isEnabled = !running
+        }
+
+        private func build() {
+            for control in [taskField, urlField, messageField] {
+                control.delegate = self
+                control.translatesAutoresizingMaskIntoConstraints = false
+            }
+            taskField.placeholderString = "Task for the browser agent"
+            urlField.placeholderString = "file:// or allowed page URL (optional)"
+            messageField.placeholderString = "Follow-up instruction"
+            statusLabel.lineBreakMode = .byTruncatingTail
+            statusLabel.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+            statusLabel.textColor = .secondaryLabelColor
+            statusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            startButton.target = self
+            startButton.action = #selector(startTask)
+            startButton.keyEquivalent = "\r"
+            stopButton.target = self
+            stopButton.action = #selector(stopTask)
+            stopButton.isEnabled = false
+            sendButton.target = self
+            sendButton.action = #selector(sendMessage)
+            sendButton.isEnabled = false
+
+            let taskRow = NSStackView(views: [label("Task"), taskField, label("URL"), urlField, startButton, stopButton])
+            taskRow.orientation = .horizontal
+            taskRow.spacing = 8
+            taskRow.translatesAutoresizingMaskIntoConstraints = false
+
+            let messageRow = NSStackView(views: [label("Message"), messageField, sendButton, statusLabel])
+            messageRow.orientation = .horizontal
+            messageRow.spacing = 8
+            messageRow.translatesAutoresizingMaskIntoConstraints = false
+
+            urlField.widthAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+            taskField.widthAnchor.constraint(greaterThanOrEqualToConstant: 260).isActive = true
+            messageField.widthAnchor.constraint(greaterThanOrEqualToConstant: 320).isActive = true
+            statusLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+
+            addSubview(taskRow)
+            addSubview(messageRow)
+            NSLayoutConstraint.activate([
+                taskRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+                taskRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+                taskRow.topAnchor.constraint(equalTo: topAnchor, constant: 8),
+                messageRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+                messageRow.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+                messageRow.topAnchor.constraint(equalTo: taskRow.bottomAnchor, constant: 6),
+            ])
+        }
+
+        private func label(_ text: String) -> NSTextField {
+            let result = NSTextField(labelWithString: text)
+            result.font = .systemFont(ofSize: 11, weight: .medium)
+            return result
+        }
+
+        @objc private func startTask() {
+            let task = taskField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !task.isEmpty else {
+                setError("Enter a task before starting.")
+                return
+            }
+            let url = urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            statusLabel.textColor = .secondaryLabelColor
+            onStart?(task, url.isEmpty ? nil : url)
+        }
+
+        @objc private func stopTask() {
+            onStop?()
+        }
+
+        @objc private func sendMessage() {
+            let message = messageField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !message.isEmpty else { return }
+            onSendMessage?(message)
+            messageField.stringValue = ""
         }
     }
 

@@ -35,6 +35,66 @@ enum AgentAction: Sendable, Equatable {
     case wait(WaitSpec)
 }
 
+enum ActionDeliveryStatus: String, Codable, Sendable {
+    case planned
+    case delivering
+    case rejected
+    case notDelivered = "not-delivered"
+    case delivered
+    case observed
+    case settled
+    case timedOut = "timed-out"
+    case cancelled
+
+    var isFailure: Bool {
+        self == .rejected || self == .notDelivered || self == .timedOut || self == .cancelled
+    }
+}
+
+enum ActionBatchPhase: String, Codable, Sendable {
+    case planned
+    case delivering
+    case allActionsDelivered
+    case settled
+    case resultPersisted
+    case recoveryRequired
+}
+
+enum ActionConsequence: String, Codable, Sendable {
+    case readOnly
+    case reversible
+    case stateChanging
+    case external
+}
+
+struct ActionReceipt: Codable, Sendable, Equatable {
+    var id: String
+    var index: Int
+    var summary: String
+    var status: ActionDeliveryStatus
+    var consequence: ActionConsequence
+    var detail: String
+    var startedAt: Date?
+    var completedAt: Date?
+
+    var isTerminalFailure: Bool { status.isFailure }
+
+    var resultLine: String {
+        "\(index) \(summary): \(status.rawValue)\(detail.isEmpty ? "" : ", \(detail)")"
+    }
+}
+
+struct ActionBatchRecord: Codable, Sendable, Equatable {
+    var id: String
+    var toolCallID: String?
+    var step: Int
+    var phase: ActionBatchPhase
+    var createdAt: Date
+    var receipts: [ActionReceipt]
+    var settlement: ObservationConfidence?
+    var recoveryReason: String?
+}
+
 enum ActionParser {
     /// Why a batch was rejected, in the terms the model used. `parse` reads the
     /// batch out of `actions`; a call that answers with the fields of one action
@@ -70,6 +130,16 @@ enum ActionParser {
             return parseCompact(parts.map(String.init))
         }
         return []
+    }
+
+    /// Object-form actions are strict: one malformed member rejects the batch
+    /// instead of letting the remaining members execute out of sequence.
+    static func partialRejection(arguments: [String: Any], parsedCount: Int) -> String? {
+        guard let objects = arguments["actions"] as? [[String: Any]],
+              parsedCount != objects.count
+        else { return nil }
+        let invalid = objects.count - parsedCount
+        return "the actions array contained \(invalid) invalid \(invalid == 1 ? "entry" : "entries"); the batch was rejected before any action ran"
     }
 
     private static func parseCompact(_ values: [Any]) -> [AgentAction] {
@@ -155,7 +225,7 @@ enum ActionParser {
     private static func inferredType(_ object: [String: Any]) -> String {
         if let type = object["type"] as? String {
             let known: Set<String> = ["click", "move", "drag", "scroll", "key", "type", "wait"]
-            if known.contains(type.lowercased()) { return type.lowercased() }
+            return known.contains(type.lowercased()) ? type.lowercased() : ""
         }
         if object["text"] != nil { return "type" }
         if object["from"] != nil, object["to"] != nil { return "drag" }
@@ -186,7 +256,9 @@ enum ActionParser {
         switch type {
         case "click":
             guard let target = target(object) else { return nil }
-            return .click(target, button: (object["button"] as? String ?? "main").lowercased())
+            let button = (object["button"] as? String ?? "main").lowercased()
+            guard button == "main" || button == "secondary" else { return nil }
+            return .click(target, button: button)
         case "move":
             guard let target = target(object, offsetAllowed: true) else { return nil }
             return .move(target)
@@ -218,6 +290,12 @@ enum ActionParser {
         case "key":
             guard let key = object["key"] as? String else { return nil }
             let modifiers = (object["modifiers"] as? [String]) ?? []
+            let supportedModifiers: Set<String> = [
+                "alt", "option", "control", "ctrl", "meta", "command", "cmd", "shift",
+            ]
+            guard modifiers.allSatisfy({ supportedModifiers.contains($0.lowercased()) }) else {
+                return nil
+            }
             return .key(key, modifiers: modifiers)
         case "type":
             guard let text = object["text"] as? String else { return nil }
@@ -286,69 +364,139 @@ enum ActionParser {
 }
 
 enum ActionPlayer {
-    /// Applies one batch and returns the result line for each action. Rendering
-    /// opportunities stay suppressed while the batch runs: the caller grants
-    /// one after the last action, so the input events accumulate as one
-    /// batched UI update. Every pointer action moves the shared `pointer`, so
-    /// the batch ends with a line saying where it left it.
+    /// Delivers one non-wait action. Waits are async browser operations and are
+    /// applied by `AgentLoop` so every wait receives the same settle/change
+    /// semantics regardless of its position in a batch.
     static func apply(
-        _ actions: [AgentAction],
+        _ action: AgentAction,
+        receipt: ActionReceipt,
         grid: GridDescriptor,
         pointer: Pointer,
         engine: EngineBridge
-    ) -> [String] {
-        var lines: [String] = []
-        for (index, action) in actions.enumerated() {
-            let number = index + 1
-            let outcome: String
-            switch action {
-            case .click(let target, let button):
-                guard let point = resolve(target, grid: grid, pointer: pointer) else {
-                    lines.append("\(number) click \(name(of: target)): rejected, the cell lies outside the grid")
-                    continue
-                }
-                outcome = click(point: point, button: button, engine: engine)
-                lines.append("\(number) click \(name(of: target)): \(outcome)")
-            case .move(let target):
-                guard let point = resolve(target, grid: grid, pointer: pointer) else {
-                    lines.append("\(number) move \(name(of: target)): rejected, the cell lies outside the grid")
-                    continue
-                }
-                outcome = sendPointer(phase: "move", point: point, buttons: 0, engine: engine)
-                lines.append("\(number) move \(name(of: target)): \(outcome)")
-            case .drag(let from, let to):
-                guard let start = resolve(from, grid: grid, pointer: pointer),
-                      let end = resolve(to, grid: grid, pointer: pointer)
-                else {
-                    lines.append("\(number) drag \(name(of: from)) to \(name(of: to)): rejected, a cell lies outside the grid")
-                    continue
-                }
-                outcome = drag(from: start, to: end, engine: engine)
-                lines.append("\(number) drag \(name(of: from)) to \(name(of: to)): \(outcome)")
-            case .scroll(let target, let dx, let dy):
-                guard let point = resolve(target, grid: grid, pointer: pointer) else {
-                    lines.append("\(number) scroll \(name(of: target)): rejected, the cell lies outside the grid")
-                    continue
-                }
-                outcome = scroll(point: point, dx: dx, dy: dy, engine: engine)
-                lines.append("\(number) scroll \(name(of: target)): \(outcome)")
-            case .key(let key, let modifiers):
-                outcome = press(key: key, modifiers: modifiers, engine: engine)
-                lines.append("\(number) key \(key): \(outcome)")
-            case .type(let text):
-                outcome = type(text: text, engine: engine)
-                lines.append("\(number) type \(preview(text)): \(outcome)")
-            case .wait(.milliseconds(let milliseconds)):
-                Thread.sleep(forTimeInterval: Double(milliseconds) / 1000)
-                lines.append("\(number) wait \(milliseconds) ms: delivered")
-            case .wait(.change(let maxMilliseconds)):
-                lines.append("\(number) wait until change, max \(maxMilliseconds) ms: handled by the harness")
+    ) -> ActionReceipt {
+        var result = receipt
+        result.completedAt = nil
+        switch action {
+        case .click(let target, let button):
+            guard let point = resolve(target, grid: grid, pointer: pointer) else {
+                return rejected(result, "the cell lies outside the active grid")
             }
+            result = delivered(result, click(point: point, button: button, engine: engine))
+            if result.status == .delivered {
+                pointer.move(to: point, within: grid.origin)
+            }
+        case .move(let target):
+            guard let point = resolve(target, grid: grid, pointer: pointer) else {
+                return rejected(result, "the cell lies outside the active grid")
+            }
+            result = delivered(
+                result,
+                sendPointer(phase: "move", point: point, buttons: 0, engine: engine)
+            )
+            if result.status == .delivered {
+                pointer.move(to: point, within: grid.origin)
+            }
+        case .drag(let from, let to):
+            guard let start = resolve(from, grid: grid, pointer: pointer),
+                  let end = resolve(to, grid: grid, pointer: pointer)
+            else {
+                return rejected(result, "a cell lies outside the active grid")
+            }
+            result = delivered(result, drag(from: start, to: end, engine: engine))
+            if result.status == .delivered {
+                pointer.move(to: end, within: grid.origin)
+            }
+        case .scroll(let target, let dx, let dy):
+            guard let point = resolve(target, grid: grid, pointer: pointer) else {
+                return rejected(result, "the cell lies outside the active grid")
+            }
+            result = delivered(
+                result,
+                scroll(point: point, dx: dx, dy: dy, engine: engine)
+            )
+            if result.status == .delivered {
+                pointer.move(to: point, within: grid.origin)
+            }
+        case .key(let key, let modifiers):
+            result = delivered(
+                result,
+                press(key: key, modifiers: modifiers, engine: engine)
+            )
+        case .type(let text):
+            result = delivered(result, type(text: text, engine: engine))
+        case .wait:
+            return rejected(result, "waits must be applied by the asynchronous browser loop")
         }
-        if !lines.isEmpty {
-            lines.append(pointer.describe(in: grid))
+        return result
+    }
+
+    static func receipt(
+        for action: AgentAction,
+        index: Int,
+        batchID: String
+    ) -> ActionReceipt {
+        ActionReceipt(
+            id: "\(batchID)-action-\(index)",
+            index: index,
+            summary: name(of: action),
+            status: .planned,
+            consequence: consequence(of: action),
+            detail: "",
+            startedAt: nil,
+            completedAt: nil
+        )
+    }
+
+    static func name(of action: AgentAction) -> String {
+        switch action {
+        case .click(let target, let button):
+            return "click \(name(of: target))\(button == "main" ? "" : " with \(button) button")"
+        case .move(let target):
+            return "move \(name(of: target))"
+        case .drag(let from, let to):
+            return "drag \(name(of: from)) to \(name(of: to))"
+        case .scroll(let target, let dx, let dy):
+            return "scroll \(name(of: target)) by (\(Int(dx.rounded())), \(Int(dy.rounded())))"
+        case .key(let key, let modifiers):
+            let prefix = modifiers.isEmpty ? "" : modifiers.joined(separator: "+") + "+"
+            return "key \(prefix)\(key)"
+        case .type(let text):
+            return "type \(preview(text))"
+        case .wait(.milliseconds(let milliseconds)):
+            return "wait \(milliseconds) ms"
+        case .wait(.change(let maxMilliseconds)):
+            return "wait until change, max \(maxMilliseconds) ms"
         }
-        return lines
+    }
+
+    static func consequence(of action: AgentAction) -> ActionConsequence {
+        switch action {
+        case .move, .scroll:
+            return .reversible
+        case .wait:
+            return .readOnly
+        case .click, .drag, .key, .type:
+            return .stateChanging
+        }
+    }
+
+    private static func rejected(
+        _ receipt: ActionReceipt,
+        _ detail: String
+    ) -> ActionReceipt {
+        var receipt = receipt
+        receipt.status = .rejected
+        receipt.detail = detail
+        receipt.completedAt = Date()
+        return receipt
+    }
+
+    private static func delivered(_ receipt: ActionReceipt, _ ok: Bool) -> ActionReceipt {
+        var receipt = receipt
+        receipt.status = ok ? .delivered : .notDelivered
+        receipt.detail = ok ? "" : "the engine refused the event"
+        receipt.completedAt = Date()
+        return receipt
     }
 
     /// Moves the pointer to where the target names and returns that point.
@@ -361,7 +509,7 @@ enum ActionPlayer {
         switch target {
         case .cell(let cell):
             guard let point = grid.point(label: cell.cell, at: cell.at) else { return nil }
-            return pointer.move(to: point, within: bounds)
+            return clamped(point, within: bounds)
         case .here:
             return pointer.position
         case .cells(let x, let y):
@@ -370,12 +518,19 @@ enum ActionPlayer {
                 x: current.x + CGFloat(x) * grid.cellWidth,
                 y: current.y + CGFloat(y) * grid.cellHeight
             )
-            return pointer.move(to: moved, within: bounds)
+            return clamped(moved, within: bounds)
         case .offset(let offset):
             let current = pointer.position
             let moved = CGPoint(x: current.x + offset.width, y: current.y + offset.height)
-            return pointer.move(to: moved, within: bounds)
+            return clamped(moved, within: bounds)
         }
+    }
+
+    private static func clamped(_ point: CGPoint, within bounds: CGRect) -> CGPoint {
+        CGPoint(
+            x: min(max(point.x, bounds.minX + 0.5), bounds.maxX - 0.5),
+            y: min(max(point.y, bounds.minY + 0.5), bounds.maxY - 0.5)
+        )
     }
 
     private static func name(of target: PointerTarget) -> String {
@@ -401,29 +556,46 @@ enum ActionPlayer {
         return trimmed.count > 40 ? String(trimmed.prefix(40)) + "…" : trimmed
     }
 
-    private static func click(point: CGPoint, button: String, engine: EngineBridge) -> String {
+    private static func click(point: CGPoint, button: String, engine: EngineBridge) -> Bool {
         let buttons = button == "secondary" ? 2 : 1
-        var ok = sendPointer(phase: "move", point: point, buttons: 0, engine: engine) == "delivered"
-        ok = sendPointer(phase: "down", point: point, buttons: buttons, button: button, engine: engine) == "delivered" && ok
-        ok = sendPointer(phase: "up", point: point, buttons: 0, button: button, engine: engine) == "delivered" && ok
-        return ok ? "delivered" : "rejected, the engine refused the event"
+        var ok = sendPointer(phase: "move", point: point, buttons: 0, engine: engine)
+        ok = sendPointer(
+            phase: "down",
+            point: point,
+            buttons: buttons,
+            button: button,
+            engine: engine
+        ) && ok
+        ok = sendPointer(
+            phase: "up",
+            point: point,
+            buttons: 0,
+            button: button,
+            engine: engine
+        ) && ok
+        return ok
     }
 
-    private static func drag(from: CGPoint, to: CGPoint, engine: EngineBridge) -> String {
-        var ok = sendPointer(phase: "move", point: from, buttons: 0, engine: engine) == "delivered"
-        ok = sendPointer(phase: "down", point: from, buttons: 1, engine: engine) == "delivered" && ok
+    private static func drag(from: CGPoint, to: CGPoint, engine: EngineBridge) -> Bool {
+        var ok = sendPointer(phase: "move", point: from, buttons: 0, engine: engine)
+        ok = sendPointer(phase: "down", point: from, buttons: 1, engine: engine) && ok
         let steps = 8
         for step in 1...steps {
             let t = CGFloat(step) / CGFloat(steps)
             let point = CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t)
-            ok = sendPointer(phase: "move", point: point, buttons: 1, engine: engine) == "delivered" && ok
+            ok = sendPointer(phase: "move", point: point, buttons: 1, engine: engine) && ok
         }
-        ok = sendPointer(phase: "up", point: to, buttons: 0, engine: engine) == "delivered" && ok
-        return ok ? "delivered" : "rejected, the engine refused an event"
+        ok = sendPointer(phase: "up", point: to, buttons: 0, engine: engine) && ok
+        return ok
     }
 
-    private static func scroll(point: CGPoint, dx: Double, dy: Double, engine: EngineBridge) -> String {
-        _ = sendPointer(phase: "move", point: point, buttons: 0, engine: engine)
+    private static func scroll(point: CGPoint, dx: Double, dy: Double, engine: EngineBridge) -> Bool {
+        var ok = sendPointer(
+            phase: "move",
+            point: point,
+            buttons: 0,
+            engine: engine
+        )
         let event: [String: Any] = [
             "type": "wheel",
             "x": point.x,
@@ -432,7 +604,8 @@ enum ActionPlayer {
             "dy": dy,
             "modifiers": 0,
         ]
-        return engine.send(JSON.string(event)) ? "delivered" : "rejected, the engine refused the event"
+        ok = engine.send(JSON.string(event)) && ok
+        return ok
     }
 
     private static func sendPointer(
@@ -441,7 +614,7 @@ enum ActionPlayer {
         buttons: Int,
         button: String = "main",
         engine: EngineBridge
-    ) -> String {
+    ) -> Bool {
         let event: [String: Any] = [
             "type": "pointer",
             "phase": phase,
@@ -451,10 +624,10 @@ enum ActionPlayer {
             "button": button,
             "modifiers": 0,
         ]
-        return engine.send(JSON.string(event)) ? "delivered" : "rejected, the engine refused the event"
+        return engine.send(JSON.string(event))
     }
 
-    private static func press(key: String, modifiers: [String], engine: EngineBridge) -> String {
+    private static func press(key: String, modifiers: [String], engine: EngineBridge) -> Bool {
         let bits = modifierBits(modifiers)
         let code = keyCode(for: key)
         let shifted = modifiers.contains { $0.lowercased() == "shift" }
@@ -476,18 +649,18 @@ enum ActionPlayer {
             "modifiers": bits,
         ]
         let ok = engine.send(JSON.string(down)) && engine.send(JSON.string(up))
-        return ok ? "delivered" : "rejected, the engine refused the event"
+        return ok
     }
 
-    private static func type(text: String, engine: EngineBridge) -> String {
+    private static func type(text: String, engine: EngineBridge) -> Bool {
         for character in text {
             if character == "\n" {
-                if press(key: "Enter", modifiers: [], engine: engine) != "delivered" {
-                    return "rejected, the engine refused a key event"
+                if !press(key: "Enter", modifiers: [], engine: engine) {
+                    return false
                 }
             } else if character.isASCII {
-                if press(key: String(character), modifiers: [], engine: engine) != "delivered" {
-                    return "rejected, the engine refused a key event"
+                if !press(key: String(character), modifiers: [], engine: engine) {
+                    return false
                 }
             } else {
                 let event: [String: Any] = [
@@ -495,11 +668,11 @@ enum ActionPlayer {
                     "text": String(character),
                 ]
                 if !engine.send(JSON.string(event)) {
-                    return "rejected, the engine refused an IME event"
+                    return false
                 }
             }
         }
-        return "delivered"
+        return true
     }
 
     private static func modifierBits(_ modifiers: [String]) -> Int {

@@ -28,6 +28,7 @@ enum AppPaths {
     static var adapters: URL { root.appendingPathComponent("adapters", isDirectory: true) }
     static var journal: URL { root.appendingPathComponent("journal.md") }
     static var settingsFile: URL { root.appendingPathComponent("settings.json") }
+    static var cdpMetadataFile: URL { root.appendingPathComponent("cdp-auth.json") }
 
     static func prepare() throws {
         for directory in [root, environments, trajectories, adapters] {
@@ -35,13 +36,25 @@ enum AppPaths {
         }
     }
 
-    static func newRunDirectory(label: String) -> URL {
+    static func newRunDirectory(label: String) throws -> URL {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyyMMdd-HHmmss"
         let safe = label.isEmpty ? "run" : label.replacingOccurrences(of: "/", with: "-")
         let url = trajectories.appendingPathComponent("\(formatter.string(from: Date()))-\(safe)-\(UUID().uuidString.prefix(6))")
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            let probe = url.appendingPathComponent(".writable")
+            try Data("ready".utf8).write(to: probe, options: .atomic)
+            try FileManager.default.removeItem(at: probe)
+        } catch {
+            AgentLog.write("run directory creation failed path=\(url.path): \(error.localizedDescription)")
+            throw StorageError.operation(
+                "create run directory",
+                path: url.path,
+                reason: error.localizedDescription
+            )
+        }
         return url
     }
 }
@@ -56,6 +69,16 @@ struct AgentSettings: Codable, Sendable {
     /// means `ModelRuntime.Configuration.defaultMaxTokens`.
     var maxTokens: Int? = nil
     var recentCaptures: Int = 1
+    /// Total prepared prompt tokens, including the system prompt, chat template
+    /// and resized media tokens.
+    var maxPromptTokens: Int = 32_000
+    /// Hard limits for a single model task. The teacher path remains resumable
+    /// but is bounded by the same persisted counters.
+    var maxTaskTurns: Int = 40
+    var maxTaskActions: Int = 256
+    var maxActionsPerBatch: Int = 24
+    var maxTaskSeconds: Int = 1_800
+    var maxRepeatedStates: Int = 3
     var cellSizePoints: Int = 64
     var keepLowScoreCapturesDays: Int = 7
     var trainingEnabled: Bool = false
@@ -82,18 +105,287 @@ struct AgentSettings: Codable, Sendable {
 
     static let defaults = AgentSettings()
 
-    static func load() -> AgentSettings {
-        guard let data = try? Data(contentsOf: AppPaths.settingsFile),
-              let settings = try? JSONDecoder().decode(AgentSettings.self, from: data)
-        else { return .defaults }
-        return settings
+    private enum CodingKeys: String, CodingKey {
+        case adapterID, modelDirectory, maxTokens, recentCaptures, maxPromptTokens
+        case maxTaskTurns, maxTaskActions, maxActionsPerBatch, maxTaskSeconds
+        case maxRepeatedStates, cellSizePoints, keepLowScoreCapturesDays
+        case trainingEnabled, maxTrainingSteps, maxDataDirectoryMegabytes
+        case maxConsecutiveDiscards, trainingSessionExamples, trainingPasses
+        case trainingLearningRate, trainingBatchSize, checkpointEverySteps
+        case candidateEvaluationRuns, candidateMargin, candidateAssignmentProbability
     }
 
-    func save() {
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        adapterID = try container.decodeIfPresent(String.self, forKey: .adapterID)
+        modelDirectory = try container.decodeIfPresent(String.self, forKey: .modelDirectory)
+        maxTokens = try container.decodeIfPresent(Int.self, forKey: .maxTokens)
+        recentCaptures = try container.decodeIfPresent(Int.self, forKey: .recentCaptures) ?? 1
+        maxPromptTokens = try container.decodeIfPresent(Int.self, forKey: .maxPromptTokens) ?? 32_000
+        maxTaskTurns = try container.decodeIfPresent(Int.self, forKey: .maxTaskTurns) ?? 40
+        maxTaskActions = try container.decodeIfPresent(Int.self, forKey: .maxTaskActions) ?? 256
+        maxActionsPerBatch = try container.decodeIfPresent(Int.self, forKey: .maxActionsPerBatch) ?? 24
+        maxTaskSeconds = try container.decodeIfPresent(Int.self, forKey: .maxTaskSeconds) ?? 1_800
+        maxRepeatedStates = try container.decodeIfPresent(Int.self, forKey: .maxRepeatedStates) ?? 3
+        cellSizePoints = try container.decodeIfPresent(Int.self, forKey: .cellSizePoints) ?? 64
+        keepLowScoreCapturesDays =
+            try container.decodeIfPresent(Int.self, forKey: .keepLowScoreCapturesDays) ?? 7
+        trainingEnabled =
+            try container.decodeIfPresent(Bool.self, forKey: .trainingEnabled) ?? false
+        maxTrainingSteps =
+            try container.decodeIfPresent(Int.self, forKey: .maxTrainingSteps) ?? 20_000
+        maxDataDirectoryMegabytes =
+            try container.decodeIfPresent(Int.self, forKey: .maxDataDirectoryMegabytes) ?? 4_096
+        maxConsecutiveDiscards =
+            try container.decodeIfPresent(Int.self, forKey: .maxConsecutiveDiscards) ?? 3
+        trainingSessionExamples =
+            try container.decodeIfPresent(Int.self, forKey: .trainingSessionExamples) ?? 128
+        trainingPasses = try container.decodeIfPresent(Int.self, forKey: .trainingPasses) ?? 1
+        trainingLearningRate =
+            try container.decodeIfPresent(Double.self, forKey: .trainingLearningRate)
+        trainingBatchSize =
+            try container.decodeIfPresent(Int.self, forKey: .trainingBatchSize) ?? 1
+        checkpointEverySteps =
+            try container.decodeIfPresent(Int.self, forKey: .checkpointEverySteps) ?? 20
+        candidateEvaluationRuns =
+            try container.decodeIfPresent(Int.self, forKey: .candidateEvaluationRuns) ?? 8
+        candidateMargin =
+            try container.decodeIfPresent(Double.self, forKey: .candidateMargin) ?? 0.05
+        candidateAssignmentProbability =
+            try container.decodeIfPresent(Double.self, forKey: .candidateAssignmentProbability) ?? 0.2
+        try validate()
+    }
+
+    init() {}
+
+    static func load() throws -> AgentSettings {
+        let url = AppPaths.settingsFile
+        guard FileManager.default.fileExists(atPath: url.path) else { return .defaults }
+        do {
+            let data = try Data(contentsOf: url)
+            let settings = try JSONDecoder().decode(AgentSettings.self, from: data)
+            try settings.validate()
+            return settings
+        } catch {
+            AgentLog.write("settings load failed path=\(url.path): \(error.localizedDescription)")
+            throw ConfigurationError.settings(
+                path: url.path,
+                reason: error.localizedDescription
+            )
+        }
+    }
+
+    func save() throws {
+        try validate()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        if let data = try? encoder.encode(self) {
-            try? data.write(to: AppPaths.settingsFile, options: .atomic)
+        do {
+            let data = try encoder.encode(self)
+            try FS.atomicWrite(data, to: AppPaths.settingsFile)
+        } catch {
+            AgentLog.write(
+                "settings save failed path=\(AppPaths.settingsFile.path): \(error.localizedDescription)"
+            )
+            throw StorageError.operation(
+                "save settings",
+                path: AppPaths.settingsFile.path,
+                reason: error.localizedDescription
+            )
+        }
+    }
+
+    func validate() throws {
+        let positive: [(String, Int, Int)] = [
+            ("maxPromptTokens", maxPromptTokens, 1_024),
+            ("maxTaskTurns", maxTaskTurns, 1),
+            ("maxTaskActions", maxTaskActions, 1),
+            ("maxActionsPerBatch", maxActionsPerBatch, 1),
+            ("maxTaskSeconds", maxTaskSeconds, 1),
+            ("maxRepeatedStates", maxRepeatedStates, 1),
+            ("recentCaptures", recentCaptures, 1),
+            ("cellSizePoints", cellSizePoints, 24),
+            ("maxTrainingSteps", maxTrainingSteps, 1),
+            ("maxDataDirectoryMegabytes", maxDataDirectoryMegabytes, 1),
+            ("maxConsecutiveDiscards", maxConsecutiveDiscards, 1),
+            ("trainingSessionExamples", trainingSessionExamples, 1),
+            ("trainingPasses", trainingPasses, 1),
+            ("trainingBatchSize", trainingBatchSize, 1),
+            ("checkpointEverySteps", checkpointEverySteps, 1),
+            ("candidateEvaluationRuns", candidateEvaluationRuns, 1),
+        ]
+        for (name, value, minimum) in positive where value < minimum {
+            throw ConfigurationError.value(name, "must be at least \(minimum), got \(value)")
+        }
+        if let maxTokens, maxTokens < 1 {
+            throw ConfigurationError.value("maxTokens", "must be positive, got \(maxTokens)")
+        }
+        if maxActionsPerBatch > maxTaskActions {
+            throw ConfigurationError.value(
+                "maxActionsPerBatch",
+                "cannot exceed maxTaskActions"
+            )
+        }
+        guard (0...1).contains(candidateMargin) else {
+            throw ConfigurationError.value("candidateMargin", "must be between 0 and 1")
+        }
+        guard (0...1).contains(candidateAssignmentProbability) else {
+            throw ConfigurationError.value(
+                "candidateAssignmentProbability",
+                "must be between 0 and 1"
+            )
+        }
+        if let trainingLearningRate, !trainingLearningRate.isFinite || trainingLearningRate <= 0 {
+            throw ConfigurationError.value(
+                "trainingLearningRate",
+                "must be a finite positive number"
+            )
+        }
+    }
+}
+
+enum ConfigurationError: Error, LocalizedError {
+    case settings(path: String, reason: String)
+    case value(String, String)
+    case unsupported(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .settings(let path, let reason):
+            "Invalid settings at \(path): \(reason)"
+        case .value(let name, let message):
+            "Invalid \(name): \(message)."
+        case .unsupported(let message):
+            message
+        }
+    }
+}
+
+enum StorageError: Error, LocalizedError {
+    case operation(String, path: String, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .operation(let operation, let path, let reason):
+            "\(operation) failed at \(path): \(reason)"
+        }
+    }
+}
+
+struct BrowserNavigationScope: Codable, Sendable, Equatable {
+    var startURL: String
+    var fileDirectory: String?
+    var allowedFileRoots: [String]
+    var allowedOrigins: [String]
+
+    init(startURL: String, allowedOrigins: [String]) throws {
+        self.startURL = startURL
+        self.allowedFileRoots = Self.configuredFileRoots
+        self.allowedOrigins = Self.normalizeOrigins(allowedOrigins)
+        if let url = URL(string: startURL), url.isFileURL {
+            let root = url.deletingLastPathComponent().standardizedFileURL.path
+            fileDirectory = root
+        } else {
+            fileDirectory = nil
+        }
+        guard allows(startURL) else {
+            throw ConfigurationError.unsupported(
+                "Navigation to \(startURL) is outside the task's allowed browser scope."
+            )
+        }
+    }
+
+    static func configuredOrigins() throws -> [String] {
+        guard let configured =
+            ProcessInfo.processInfo.environment["AGENT_BROWSER_ALLOWED_ORIGINS"]
+        else { return [] }
+        let values = configured
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        var normalized: [String] = []
+        for value in values {
+            guard let url = URL(string: value),
+                  let scheme = url.scheme?.lowercased(),
+                  scheme == "http" || scheme == "https",
+                  url.host != nil,
+                  (url.path.isEmpty || url.path == "/"),
+                  url.query == nil,
+                  url.fragment == nil,
+                  let parsedOrigin = origin(of: url)
+            else {
+                throw ConfigurationError.unsupported(
+                    "AGENT_BROWSER_ALLOWED_ORIGINS contains invalid origin \(value)."
+                )
+            }
+            normalized.append(parsedOrigin)
+        }
+        return normalized
+    }
+
+    static var configuredFileRoots: [String] {
+        let configured = ProcessInfo.processInfo.environment["AGENT_BROWSER_ALLOWED_FILE_ROOTS"]?
+            .split(separator: ",")
+            .map {
+                URL(
+                    fileURLWithPath: $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                ).standardizedFileURL.path
+            } ?? []
+        return ([AppPaths.environments.standardizedFileURL.path] + configured)
+            .map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 }
+    }
+
+    func allows(_ candidate: String) -> Bool {
+        guard let url = URL(string: candidate), let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+        switch scheme {
+        case "about":
+            return candidate == "about:blank"
+        case "file":
+            let path = url.standardizedFileURL.path
+            let inApprovedRoot = allowedFileRoots.contains { root in
+                path.hasPrefix(root + "/") || path == root
+            }
+            let inSiteDirectory: Bool
+            if let fileDirectory {
+                let directory = url.deletingLastPathComponent().standardizedFileURL.path
+                inSiteDirectory =
+                    directory.hasPrefix(fileDirectory + "/") || directory == fileDirectory
+            } else {
+                inSiteDirectory = false
+            }
+            return inApprovedRoot && inSiteDirectory
+        case "http", "https":
+            guard let origin = Self.origin(of: url) else { return false }
+            return allowedOrigins.contains(origin)
+        default:
+            return false
+        }
+    }
+
+    func authorizes(_ consequence: ActionConsequence) -> Bool {
+        switch consequence {
+        case .readOnly, .reversible:
+            return true
+        case .stateChanging:
+            return fileDirectory != nil || !allowedOrigins.isEmpty
+        case .external:
+            return false
+        }
+    }
+
+    private static func origin(of url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else {
+            return nil
+        }
+        if let port = url.port { return "\(scheme)://\(host):\(port)" }
+        return "\(scheme)://\(host)"
+    }
+
+    private static func normalizeOrigins(_ origins: [String]) -> [String] {
+        origins.compactMap { string in
+            guard let url = URL(string: string) else { return nil }
+            return origin(of: url)
         }
     }
 }
@@ -109,19 +401,32 @@ enum JSON {
         guard JSONSerialization.isValidJSONObject(value),
               let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]),
               let string = String(data: data, encoding: .utf8)
-        else { return "{}" }
+        else {
+            AgentLog.write("JSON serialization failed operation=string")
+            return "{}"
+        }
         return string
     }
 
     static func object(_ text: String) -> [String: Any] {
         guard let data = text.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return [:] }
+        else {
+            AgentLog.write(
+                "JSON deserialization failed operation=object bytes=\(text.utf8.count)"
+            )
+            return [:]
+        }
         return object
     }
 
     static func encode<T: Encodable>(_ value: T) -> String {
-        guard let data = try? encoder.encode(value) else { return "{}" }
+        guard let data = try? encoder.encode(value) else {
+            AgentLog.write(
+                "JSON serialization failed operation=encode type=\(T.self)"
+            )
+            return "{}"
+        }
         return String(decoding: data, as: UTF8.self)
     }
 }
@@ -151,14 +456,20 @@ enum AgentLog {
         FileHandle.standardError.write(Data(line.utf8))
         queue.async {
             let root = AppPaths.root
-            try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             let url = root.appendingPathComponent("app.log")
-            if let handle = try? FileHandle(forWritingTo: url) {
-                defer { try? handle.close() }
-                _ = try? handle.seekToEnd()
-                try? handle.write(contentsOf: Data(line.utf8))
-            } else {
-                try? Data(line.utf8).write(to: url)
+            do {
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+                if let handle = try? FileHandle(forWritingTo: url) {
+                    defer { try? handle.close() }
+                    try handle.seekToEnd()
+                    try handle.write(contentsOf: Data(line.utf8))
+                } else {
+                    try Data(line.utf8).write(to: url, options: .atomic)
+                }
+            } catch {
+                let failure =
+                    "[agent-browser] app log I/O failed operation=append path=\(url.path): \(error.localizedDescription)\n"
+                FileHandle.standardError.write(Data(failure.utf8))
             }
         }
     }

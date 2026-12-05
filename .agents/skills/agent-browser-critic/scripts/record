@@ -10,7 +10,15 @@
 
 import { readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { currentRun, parseArgs, readJSON, writeJSON } from "../../agent-browser-test/scripts/lib.mjs";
+import {
+  currentRun,
+  parseArgs,
+  readJSON,
+  stableHash,
+  validateRunIdentity,
+  writeImmutableJSON,
+  writeJSON,
+} from "../../agent-browser-test/scripts/lib.mjs";
 
 const progressValues = new Set(["advance", "retry", "regress"]);
 
@@ -45,6 +53,13 @@ if (!runDirectory) {
   runDirectory = run.runDir;
 }
 runDirectory = resolve(String(runDirectory));
+let identity;
+try {
+  identity = await validateRunIdentity(runDirectory);
+} catch (error) {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(2);
+}
 
 let answerText;
 try {
@@ -110,12 +125,26 @@ steps.set(step, {
 const ordered = [...steps.values()].sort((a, b) => a.step - b.step);
 const landed = ordered.filter((entry) => entry.landed).length;
 const training = ordered.filter((entry) => entry.train).length;
-await writeJSON(url, {
+const updated = {
   ...existing,
+  schemaVersion: 1,
+  reviewVersion: 1,
+  runID: identity.runID,
+  identityHash: identity.identityHash,
   reviewedAt: new Date().toISOString(),
   steps: ordered,
   summary: { reviewed: ordered.length, landed, training },
-});
+};
+const versionHash = stableHash(updated);
+await writeImmutableJSON(
+  join(
+    runDirectory,
+    "step-review-versions",
+    `${versionHash.slice("sha256:".length)}.json`
+  ),
+  { ...updated, versionHash }
+);
+await writeJSON(url, { ...updated, versionHash });
 process.stdout.write(
   `step ${step}: landed=${answer.landed} progress=${answer.progress} train=${answer.train}\n`
 );

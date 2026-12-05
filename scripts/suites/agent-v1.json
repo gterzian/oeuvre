@@ -1,9 +1,12 @@
 {
   "name": "agent-v1",
+  "cohort": "test",
   "runs": 1,
   "timeout": 150,
   "tasks": [
     {
+      "id": "login-alice",
+      "family": "credential-form",
       "environment": "login-alice",
       "source": "examples/login",
       "task": "Log in as Alice with password wonderland.",
@@ -23,6 +26,8 @@
       }
     },
     {
+      "id": "search-dune",
+      "family": "search",
       "environment": "search-dune",
       "source": "examples/search",
       "task": "Search for Dune.",
