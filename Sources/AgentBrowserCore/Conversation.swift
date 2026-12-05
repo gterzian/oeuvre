@@ -351,6 +351,24 @@ struct ConversationWindow {
     var promptTokens: Int
     var summarizedSteps: [Int]
 
+    /// The transcript with only the newest `recentCaptures` captures kept.
+    ///
+    /// A capture message exists to carry its image, so an older one is dropped
+    /// whole rather than rewritten to say its image is gone: the result line the
+    /// tool returned above it already carries the step's caption, its grid and
+    /// its outcome, and a placeholder line would only spend tokens repeating
+    /// that the frame is missing.
+    static func carriedCaptures(
+        _ messages: [StoredMessage],
+        recentCaptures: Int
+    ) -> [StoredMessage] {
+        let captureIndices = messages.indices.filter { messages[$0].isCapture }
+        let carried = Set(captureIndices.suffix(max(0, recentCaptures)))
+        return messages.enumerated()
+            .filter { index, message in !message.isCapture || carried.contains(index) }
+            .map(\.element)
+    }
+
     /// Synchronous compatibility for the trainer's immutable extraction path.
     /// Live inference uses the async, prepared-token budget overload below.
     static func build(
@@ -358,14 +376,7 @@ struct ConversationWindow {
         recentCaptures: Int,
         characterBudget: Int
     ) -> [Chat.Message] {
-        var messages = record.messages
-        let captureIndices = messages.indices.filter { messages[$0].isCapture }
-        let dropImages = Set(captureIndices.dropLast(max(0, recentCaptures)))
-        for index in dropImages {
-            messages[index].imagePaths = []
-            messages[index].content =
-                "Capture of step \(messages[index].step) omitted. \(messages[index].content)"
-        }
+        var messages = carriedCaptures(record.messages, recentCaptures: recentCaptures)
         var used = messages.reduce(0) { $0 + $1.content.count }
         var summaryNotes: [String] = []
         while used > characterBudget,
@@ -411,13 +422,7 @@ struct ConversationWindow {
                 summarizedSteps: []
             )
         }
-        let captureIndices = messages.indices.filter { messages[$0].isCapture }
-        let dropImages = Set(captureIndices.dropLast(max(0, recentCaptures)))
-        for index in dropImages {
-            let step = messages[index].step
-            messages[index].imagePaths = []
-            messages[index].content = "Capture of step \(step) omitted. \(messages[index].content)"
-        }
+        messages = carriedCaptures(messages, recentCaptures: recentCaptures)
 
         var summarizedSteps: [Int] = []
         while true {

@@ -439,31 +439,12 @@ public actor ModelRuntime {
         return (session.streamDetails(to: messages), false)
     }
 
-    /// A capture is rewritten when it leaves `recentCaptures`: the window
-    /// drops its images and prepends an "omitted" line. The session's cache
-    /// still holds the image it was sent with, because a reused session never
-    /// re-sends that message. Fingerprinting a capture by the note it carried,
-    /// not by its current images or omission prefix, keeps the prefix stable so
-    /// the next turn reuses the cache instead of re-prefilling the transcript.
     private static func fingerprint(of message: Chat.Message) -> MessageFingerprint {
-        if let note = captureNote(of: message) {
-            return MessageFingerprint(role: message.role.rawValue, content: note, imageCount: 0)
-        }
-        return MessageFingerprint(
+        MessageFingerprint(
             role: message.role.rawValue,
             content: message.content,
             imageCount: message.images.count
         )
-    }
-
-    /// The note a capture carried before the window omitted its image, or nil
-    /// for a message that is not a capture.
-    private static func captureNote(of message: Chat.Message) -> String? {
-        if !message.images.isEmpty { return message.content }
-        guard message.content.hasPrefix("Capture of step "),
-              let omission = message.content.range(of: "omitted. ")
-        else { return nil }
-        return String(message.content[omission.upperBound...])
     }
 
     /// Counts the exact prepared model input, including the chat template and

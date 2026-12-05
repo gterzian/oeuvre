@@ -15,13 +15,18 @@ step corrects is training data, not a page bug. The harness needs only:
 - `trace.js` on every page, so `launch` records the pointer and page events;
 - a result line or app-log entry the agent's step can be judged against;
 - a completion the checks can find, either on the page or in the log;
+- no control painted as focused while it is not. A field that rests blue, or that
+  has no focus style at all, is read as focused from the capture and the agent
+  types into the page instead of the field. Rest the field neutral and mark focus
+  on the box — `examples/*/site` toggles a `focused` class on `focusin`/`focusout`
+  rather than relying on `:focus-within`, since the engine's selector support is
+  the riskier dependency;
 - targets that align with the grid, so a cell centre reaches the control. The
   grid is the harness's pointer model, not a page-design rule. `scripts/cells`
-  reports the element each cell centre reaches and `--expect
-  <cell>=<fragment>` fails on a mismatch, but this engine returns a zero
-  `getBoundingClientRect` for every element, so the tool reports nothing;
-  confirm cell centres by pressing them in a teacher batch (README, known
-  limits).
+  reports the element each cell centre reaches, and `--expect <cell>=<fragment>`
+  fails on a mismatch — the fragment is part of the hit's own description, so the
+  hello form checks `C3=#name D4=label.agree B6=#submit`. Run it against the
+  installed environment, not the source file.
 
 A page with no stable ids or no completion cannot be checked; fix those facts
 before using it. `hello/` is the simple reference.

@@ -79,9 +79,11 @@ improvise, when a skill cannot run.
   data.
 - A web app written for a task is verified against formal-web before it is
   used for training or rated. Read the rendered layout and drive the controls
-  over CDP: cell-aligned controls are checked by comparing each control's
-  rect with the grid descriptor, and the flow is checked by clicking cell
-  centres and reading the page's own trace entries.
+  over CDP: `.agents/skills/agent-browser-test/scripts/cells --expect
+  <cell>=<fragment>` proves each cell centre reaches the control it should, and
+  the flow is checked by clicking cell centres and reading the page's own trace
+  entries. A control that paints itself as focused while it is not is a page
+  bug, not a model failure: the agent reads focus from the capture.
 - Every test failure is a regression until proven otherwise. Verify a baseline
   before calling a failure pre-existing.
 - Document only verified facts: state what was observed, what was tried, and
@@ -141,6 +143,10 @@ keep only toggles that serve ongoing diagnosis (`AGENT_BROWSER_GRID`,
   binding crate are Rust.
 - `Sources/AgentBrowserCore` holds the harness, the loop and the UI. Keep the
   UI on the main actor and the loop off it.
+- The window is a view: the frame the agent received and the session transcript.
+  It carries no controls — a task arrives over the `Agent` CDP domain and
+  configuration is `settings.json` — so work that would need someone to click
+  something belongs in the settings file or the endpoint.
 - The model runtime is the only target that imports `mlx-swift-lm`,
   `swift-huggingface` and `swift-transformers`.
 

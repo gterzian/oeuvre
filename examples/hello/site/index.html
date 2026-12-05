@@ -19,8 +19,13 @@
     label { display: block; }
     /* The hint sits inside the field's own box, so the text that names the
        field and the box that takes focus are the same target. */
+    /* The resting field is neutral and only the focused field is blue: a field
+       painted blue while nothing holds the caret reads to a model as focused,
+       and then typing goes to the page instead of into the field. */
     .field { position: relative; width: 448px; height: 40px; margin-top: 60px;
-             border: 3px solid #6b7280; background: #eef2f7; }
+             border: 3px solid #9ca3af; background: #fff; }
+    .field.focused { border-color: #2563eb; background: #eef2f7;
+                     box-shadow: inset 0 0 0 1px #2563eb; }
     .field .hint { position: absolute; left: 61px; top: 8px; line-height: 20px;
                    color: #6b7280; }
     .field input {
@@ -68,7 +73,15 @@
     const hint = document.querySelector(".field .hint");
     // The hint stands in for a placeholder, which this engine does not paint:
     // it goes away as soon as the field has the caret or a value.
-    nameInput.addEventListener("focusin", () => { hint.textContent = ""; });
+    const field = nameInput.parentElement;
+    nameInput.addEventListener("focusin", () => {
+      hint.textContent = "";
+      field.classList.add("focused");
+    });
+    nameInput.addEventListener("focusout", () => {
+      field.classList.remove("focused");
+      if (!nameInput.value) hint.textContent = "Your name";
+    });
     document.getElementById("submit").addEventListener("click", () => {
       const name = nameInput.value.trim();
       const agree = agreeInput.checked;

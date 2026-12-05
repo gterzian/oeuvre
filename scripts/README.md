@@ -38,10 +38,14 @@
   context; `verify` writes the step review and the critic marks it
   `train: false`, so the correction is the example.
 - `run-suite.mjs` requires a separate, trainer-disabled data directory. It
-  binds every attempt to an immutable run identity, verifies each completed
-  run and writes an incremental report and cohort manifest. It never rates a
-  run and rejects the trainer's primary `.data/` root. `heldout-v1.json`
-  covers form, credential and search task families.
+  binds every attempt to an immutable run identity, publishes the cohort
+  manifest as each run earns an identity — `verify --strict` checks a run's
+  membership, so a cohort written only after the last task would refuse every
+  run in it — and verifies each completed run, writing an incremental report. It
+  never rates a run and rejects the trainer's primary `.data/` root.
+  `heldout-v1.json` covers form, credential and search task families; a suite for
+  one family can live in the data directory, where both legs of a comparison can
+  read it.
 - `teacher.mjs` records a teacher run through the app's `Agent` domain. `start`
   creates the task, `act --file <batch.json>` submits one batch of `actions`,
   a `note` and a grounded `thinking` trace through the same pointer, result-line

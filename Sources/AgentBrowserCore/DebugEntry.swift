@@ -31,12 +31,12 @@ struct DebugEntry: Codable, Sendable, Identifiable {
     var generationTime: TimeInterval?
 }
 
-/// The debug panel reads the same entries the loop writes. Clearing the view
-/// hides them; the conversation file stays as it is.
+/// The transcript reads the same entries the loop writes. `reset` is the task's
+/// start, which is the only thing that empties the window; the conversation file
+/// keeps every task.
 final class EntryStore: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [DebugEntry] = []
-    private var hiddenBefore: Date?
 
     func append(_ entry: DebugEntry) {
         lock.lock()
@@ -47,20 +47,12 @@ final class EntryStore: @unchecked Sendable {
     var all: [DebugEntry] {
         lock.lock()
         defer { lock.unlock() }
-        guard let hiddenBefore else { return entries }
-        return entries.filter { $0.time >= hiddenBefore }
-    }
-
-    func clearView() {
-        lock.lock()
-        hiddenBefore = Date()
-        lock.unlock()
+        return entries
     }
 
     func reset() {
         lock.lock()
         entries.removeAll()
-        hiddenBefore = nil
         lock.unlock()
     }
 }

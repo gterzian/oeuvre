@@ -7,8 +7,11 @@
     * { box-sizing: border-box; }
     body { margin: 0; font: 18px -apple-system, sans-serif; }
     h1 { margin: 0; height: 60px; line-height: 60px; padding: 0 64px; font-size: 30px; }
-    .field { position: relative; width: 448px; height: 60px; border: 3px solid #6b7280;
-             background: #eef2f7; }
+    /* Neutral at rest, blue only while the caret is in it. */
+    .field { position: relative; width: 448px; height: 60px; border: 3px solid #9ca3af;
+             background: #fff; }
+    .field.focused { border-color: #2563eb; background: #eef2f7;
+                     box-shadow: inset 0 0 0 1px #2563eb; }
     .field .hint { position: absolute; left: 64px; top: 18px; color: #6b7280; }
     .field input { position: absolute; inset: 0; width: 100%; height: 100%;
                    padding: 0 64px; font-size: 18px; border: none; background: transparent; }
@@ -30,7 +33,15 @@
     const queryInput = document.getElementById("query");
     const results = document.getElementById("results");
     const hint = queryInput.parentElement.querySelector(".hint");
-    queryInput.addEventListener("focusin", () => { hint.textContent = ""; });
+    const field = queryInput.parentElement;
+    queryInput.addEventListener("focusin", () => {
+      hint.textContent = "";
+      field.classList.add("focused");
+    });
+    queryInput.addEventListener("focusout", () => {
+      field.classList.remove("focused");
+      if (!queryInput.value) hint.textContent = "Search books";
+    });
     document.getElementById("search").addEventListener("click", () => {
       const query = queryInput.value.trim();
       const count = query === "Dune" ? 1 : 0;

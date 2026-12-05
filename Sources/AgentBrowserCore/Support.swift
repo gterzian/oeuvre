@@ -69,6 +69,11 @@ struct AgentSettings: Codable, Sendable {
     /// means `ModelRuntime.Configuration.defaultMaxTokens`.
     var maxTokens: Int? = nil
     var recentCaptures: Int = 1
+    /// Whether a turn primes the model's reasoning block. A reasoning model that
+    /// spends the turn restating its own result lines answers nothing, and every
+    /// token it spends there is prefilled again on the next turn. Off by default;
+    /// the reasoning block still shows in the transcript when one is produced.
+    var thinkingEnabled: Bool = false
     /// Total prepared prompt tokens, including the system prompt, chat template
     /// and resized media tokens.
     var maxPromptTokens: Int = 32_000
@@ -106,7 +111,8 @@ struct AgentSettings: Codable, Sendable {
     static let defaults = AgentSettings()
 
     private enum CodingKeys: String, CodingKey {
-        case adapterID, modelDirectory, maxTokens, recentCaptures, maxPromptTokens
+        case adapterID, modelDirectory, maxTokens, recentCaptures, thinkingEnabled
+        case maxPromptTokens
         case maxTaskTurns, maxTaskActions, maxActionsPerBatch, maxTaskSeconds
         case maxRepeatedStates, cellSizePoints, keepLowScoreCapturesDays
         case trainingEnabled, maxTrainingSteps, maxDataDirectoryMegabytes
@@ -121,6 +127,8 @@ struct AgentSettings: Codable, Sendable {
         modelDirectory = try container.decodeIfPresent(String.self, forKey: .modelDirectory)
         maxTokens = try container.decodeIfPresent(Int.self, forKey: .maxTokens)
         recentCaptures = try container.decodeIfPresent(Int.self, forKey: .recentCaptures) ?? 1
+        thinkingEnabled =
+            try container.decodeIfPresent(Bool.self, forKey: .thinkingEnabled) ?? false
         maxPromptTokens = try container.decodeIfPresent(Int.self, forKey: .maxPromptTokens) ?? 32_000
         maxTaskTurns = try container.decodeIfPresent(Int.self, forKey: .maxTaskTurns) ?? 40
         maxTaskActions = try container.decodeIfPresent(Int.self, forKey: .maxTaskActions) ?? 256

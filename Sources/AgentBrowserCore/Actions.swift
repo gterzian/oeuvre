@@ -372,7 +372,8 @@ enum ActionPlayer {
         receipt: ActionReceipt,
         grid: GridDescriptor,
         pointer: Pointer,
-        engine: EngineBridge
+        engine: EngineBridge,
+        pressedInBatch: Bool
     ) -> ActionReceipt {
         var result = receipt
         result.completedAt = nil
@@ -423,6 +424,21 @@ enum ActionPlayer {
                 press(key: key, modifiers: modifiers, engine: engine)
             )
         case .type(let text):
+            // Keystrokes go to whatever has focus, so a `type` in a batch that
+            // never pressed anything reaches the page and leaves the field
+            // empty. Reading that back afterwards costs the turn: the model has
+            // already moved on, and the value line it reads belongs to a field it
+            // thought it had filled. Refuse it before it runs instead, unless an
+            // earlier press in this batch had time to move focus.
+            if !pressedInBatch {
+                let reading = textFocus(engine: engine)
+                guard reading.acceptsText else {
+                    return rejected(
+                        result,
+                        "focus \(reading.state) \(reading.name) takes no typing; press the field in this batch before you type"
+                    )
+                }
+            }
             result = delivered(result, type(text: text, engine: engine))
         case .wait:
             return rejected(result, "waits must be applied by the asynchronous browser loop")
@@ -650,6 +666,49 @@ enum ActionPlayer {
         ]
         let ok = engine.send(JSON.string(down)) && engine.send(JSON.string(up))
         return ok
+    }
+
+    /// What the page says about the element that holds focus.
+    struct TextFocusReading {
+        var acceptsText: Bool
+        var state: String
+        var name: String
+    }
+
+    /// Whether the focused element can take text, read from the page's own
+    /// observation record. An unreadable page reports `acceptsText`, so an
+    /// engine that cannot answer never blocks a batch that might be right.
+    private static func textFocus(engine: EngineBridge) -> TextFocusReading {
+        let script = """
+        (() => {
+          const observation = window.__agentBrowserObservation || {};
+          const target = observation.focusTarget;
+          const state = observation.focusState || "unknown";
+          const name = observation.focusName || "none";
+          if (state !== "current" || !target) {
+            return JSON.stringify({ acceptsText: true, state: state, name: name });
+          }
+          const tag = String(target.tagName || "").toLowerCase();
+          const kind = String(target.type || "").toLowerCase();
+          const textless = ["button", "submit", "reset", "checkbox", "radio", "file",
+                            "range", "color", "image", "hidden"];
+          const acceptsText = target.isContentEditable === true
+            || tag === "textarea"
+            || (tag === "input" && !textless.includes(kind));
+          return JSON.stringify({ acceptsText: acceptsText, state: state, name: name });
+        })()
+        """
+        guard let json = engine.evaluate(script) as? String,
+              let data = json.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return TextFocusReading(acceptsText: true, state: "unknown", name: "unknown")
+        }
+        return TextFocusReading(
+            acceptsText: object["acceptsText"] as? Bool ?? true,
+            state: object["state"] as? String ?? "unknown",
+            name: object["name"] as? String ?? "none"
+        )
     }
 
     private static func type(text: String, engine: EngineBridge) -> Bool {

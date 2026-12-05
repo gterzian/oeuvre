@@ -219,6 +219,46 @@ function persist(status) {
   writeJSON(outputPath, summary(status));
 }
 
+const cohortPath = join(
+  dataRoot,
+  "evaluation-cohorts",
+  suiteRunID,
+  "evaluation-cohort.json"
+);
+const cohortCreatedAt = new Date().toISOString();
+
+// The cohort lists the runs bound to this suite. A run's identity is checked
+// against it before the run is verified, so it is published as each run earns an
+// identity rather than once at the end: a run verified against a cohort that does
+// not exist yet cannot verify at all.
+function publishCohort() {
+  const runs = results.flatMap((taskResult) =>
+    taskResult.runs
+      .filter((runResult) => runResult.runID)
+      .map((runResult) => ({
+        runID: runResult.runID,
+        run: runResult.runDir,
+        identityHash: runResult.identityHash,
+        taskID: taskResult.id,
+        taskHash: runResult.taskHash,
+        environmentHash: runResult.environmentHash,
+        adapterHash: runResult.adapterHash,
+      }))
+  );
+  const body = {
+    schemaVersion: 1,
+    cohortID,
+    suiteRunID,
+    suiteHash,
+    split: "test",
+    trainingAllowed: false,
+    taskCount: (suite.tasks ?? []).length,
+    runs,
+    createdAt: cohortCreatedAt,
+  };
+  writeJSON(cohortPath, { ...body, cohortHash: stableHash(body) });
+}
+
 for (const task of suite.tasks ?? []) {
   const suiteTaskID = task.id ?? stableHash({
     environment: task.environment,
@@ -300,6 +340,27 @@ for (const task of suite.tasks ?? []) {
       continue;
     }
 
+    const runResult = {
+      attempt,
+      attemptID: launchedMeta.attemptID,
+      verdict: "failure",
+      score: 0,
+      requiredFailed: false,
+      turnCount: 0,
+      timedOut: false,
+      runDir: completedMeta.runDir,
+      runID: identity.runID,
+      identityHash: identity.identityHash,
+      taskHash: identity.taskHash,
+      environmentHash: identity.environmentHash,
+      adapterHash: identity.adapterHash,
+      promptStatus: prompted.status,
+      verifyStatus: null,
+      reportValid: false,
+    };
+    taskRuns.push(runResult);
+    publishCohort();
+
     const verified = run(
       verify,
       [task.environment, "--run", completedMeta.runDir, "--strict"],
@@ -320,24 +381,13 @@ for (const task of suite.tasks ?? []) {
       `${verdict} score=${result ? (result.score * 100).toFixed(1) : "?"}% `
         + `turns=${result?.turnCount ?? "?"}`
     );
-    taskRuns.push({
-      attempt,
-      attemptID: launchedMeta.attemptID,
-      verdict,
-      score: result?.score ?? 0,
-      requiredFailed: Boolean(result?.requiredFailed),
-      turnCount: result?.turnCount ?? 0,
-      timedOut: Boolean(result?.timedOut),
-      runDir: completedMeta.runDir,
-      runID: identity.runID,
-      identityHash: identity.identityHash,
-      taskHash: identity.taskHash,
-      environmentHash: identity.environmentHash,
-      adapterHash: identity.adapterHash,
-      promptStatus: prompted.status,
-      verifyStatus: verified.status,
-      reportValid: validReport,
-    });
+    runResult.verdict = verdict;
+    runResult.score = result?.score ?? 0;
+    runResult.requiredFailed = Boolean(result?.requiredFailed);
+    runResult.turnCount = result?.turnCount ?? 0;
+    runResult.timedOut = Boolean(result?.timedOut);
+    runResult.verifyStatus = verified.status;
+    runResult.reportValid = validReport;
     taskResult.total += 1;
     if (verdict === "success") taskResult.passed += 1;
     persist("collecting");
@@ -346,35 +396,7 @@ for (const task of suite.tasks ?? []) {
 
 persist("complete");
 const final = summary("complete");
-const cohortRuns = final.tasks.flatMap((taskResult) =>
-  taskResult.runs.filter((runResult) => runResult.runID).map((runResult) => ({
-    runID: runResult.runID,
-    run: runResult.runDir,
-    identityHash: runResult.identityHash,
-    taskID: taskResult.id,
-    taskHash: runResult.taskHash,
-    environmentHash: runResult.environmentHash,
-    adapterHash: runResult.adapterHash,
-  }))
-);
-const cohortBody = {
-  schemaVersion: 1,
-  cohortID,
-  suiteRunID,
-  suiteHash,
-  split: "test",
-  trainingAllowed: false,
-  taskCount: final.tasks.length,
-  runs: cohortRuns,
-  createdAt: new Date().toISOString(),
-};
-const cohortPath = join(
-  dataRoot,
-  "evaluation-cohorts",
-  suiteRunID,
-  "evaluation-cohort.json"
-);
-writeJSON(cohortPath, { ...cohortBody, cohortHash: stableHash(cohortBody) });
+publishCohort();
 
 console.log("");
 for (const result of results) {

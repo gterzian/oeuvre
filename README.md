@@ -103,6 +103,21 @@ it, and the test skill defaults to it. The app falls back to
 `~/Library/Application Support/agent-browser/` when nothing sets a data
 directory.
 
+## The window
+
+The window shows the last frame the agent received and the session transcript.
+It has no controls: the task arrives over the `Agent` CDP domain and everything
+else is `settings.json`, so a person drives the app the same way the coding agent
+does.
+
+The transcript prints every entry the loop records, newest last, with the text
+the entry carries rather than a summary: the system prompt, each turn's
+reasoning, its output and tool calls, each tool result, and each capture's
+caption and path. A request prints its sizes and only the messages that turn
+added, so the window does not repeat the whole window once per turn — the earlier
+messages are already in the transcript where they arrived. Startup failures and
+the reply that ends a task appear as `session` lines.
+
 ## The pointer
 
 The agent has one pointer, and it is the body it moves around the page. It has
@@ -134,6 +149,15 @@ pointer at (160, 150)
 press input#name, focus input#name value "Ada"
 ```
 
+Keystrokes go to whatever has focus, so a `type` that follows no press is
+refused before it runs: when a batch has delivered no `click`, the harness asks
+the page whether the focused element takes text (`textarea`, a text-like
+`input`, or `contentEditable`) and rejects the action otherwise, with
+`focus <state> <name> takes no typing; press the field in this batch before you
+type`. The rejection is terminal for the action, so the model reads it instead of
+burning the turn on keystrokes that reached the page. The check does not fire
+after a press in the same batch, where focus moves asynchronously, and it fails
+open when the page cannot be read.
 `press` is the element the last press landed on and `focus` the element that has
 focus after the batch; both come from a listener the harness installs in the
 page, because this engine does not expose `document.activeElement` or
@@ -152,10 +176,10 @@ no valid actions: the call put type, cells at the top level instead of inside an
 
 ## Turn cost
 
-Each task keeps one chat session so the KV cache survives between turns: a turn
-prefills the tool result and the new capture instead of the whole window and its
-images. Every turn writes one line to the app log, which is the measurement to
-read before and after a change:
+A task keeps a chat session between turns — the window grows by one tool result
+and one capture — but the KV cache is rebuilt rather than extended, for the two
+reasons below, so a turn pays for the whole prompt. Every turn writes one line to
+the app log, which is the measurement to read before and after a change:
 
 ```
 model turn prompt=2651 cached=0 generated=207 reused=false first=2.1s total=4.0s rate=114/s
@@ -170,9 +194,10 @@ this task the 0.8B snapshot decodes at 76/s at 8 bits and 110-114/s at 4 bits;
 with `MLX_QWEN_FOUR_GDN=0` the 8-bit snapshot reads 67-69/s on a 4-5k-token
 prompt.
 
-`maxTokens` in `settings.json`, `--max-tokens` on the launch or the settings
-window's "Max tokens / turn" field sets what one turn may generate, thinking
-block included; absent means 8192. A turn that spends the budget inside its
+`maxTokens` in `settings.json` or `--max-tokens` on the launch sets what one turn
+may generate, thinking block included; absent means 8192. An evaluation root
+should set it near 1024: an action batch is a few hundred tokens, and a turn that
+runs to 8192 spends minutes. A turn that spends the budget inside its
 reason has nothing left for the call it was reasoning towards, and the run ends
 there. The 0.8B snapshots do reach it: a base 0.8B turn wrote 14,675 characters
 of reasoning, hit the limit and was generated again without thinking, which
@@ -181,23 +206,43 @@ tokens takes up to about 110 s at the 4-bit snapshot's 77/s, so a task timeout
 has to cover two of them.
 
 Tasks also have persistent turn, action, batch, elapsed-time and repeated-state
-budgets. They are exposed in Settings and stop a model that repeats a batch or
+budgets, set in `settings.json`. They stop a model that repeats a batch or
 continues past the configured scope; `verify`'s `budget` check remains a score
-signal rather than the safety boundary.
+signal rather than the safety boundary. An evaluation root wants them tight —
+`maxTaskTurns` 12, `maxTaskSeconds` 240, `maxRepeatedStates` 2 — because a run
+that wanders costs the whole suite rather than one sample.
 
-Measured on run `20261129-142446-hello-786C86` (12 turns): `reused=true` on the
-turns whose window only grew, yet `cached=0` throughout, with `prompt` climbing
-2297 → 5058 and `first` 10.6 s → 22.5 s. Session reuse is in place and the
-condition holds, but a turn that adds a capture carries new media, and this
-model cannot split prepared media, so the library re-prefills. In that run,
-from the fourth capture on, `reused` also goes false: the window drops the
-image of the oldest capture once there are more than `recentCaptures`, which
-changes an earlier message and with it the prefix. Getting the win needs one
-of: prepared-media splitting for this model, a window whose earlier messages
-are never rewritten, or fewer images per turn. The default window now keeps
-one capture, so a turn carries one image and the previous capture becomes a
-text line; that keeps the prompt smaller but rewrites an earlier message on
-every capture, so reuse is not the lever while the model cannot split media.
+Measured on the held-out form task with the 4B base: `prompt` 2846 → 3482 over
+three turns, about 320 tokens a turn, `cached=0` and `reused=false` on every
+turn, `first` 12.3 s → 17.6 s, 19–26 s a turn. A long run degrades: a turn at
+4–5k tokens costs 40–80 s, so a 300 s task budget is about twelve turns.
+
+`cached=0` because the library's append-only media rule is the only rule that can
+accept a turn whose suffix carries a capture, and it requires the rendered prompt
+to extend the cached tokens exactly. `Sources/AgentBrowserModel/Qwen35PreparedInputSplitting.swift`
+supplies the carve that rule needs — Qwen3.5 has the Qwen VL prepared-input
+layout, and its vision tower attends block-diagonally per image, so dropping a
+cached image leaves the other items' features unchanged — but the rule declines
+before the splitter is asked: the re-rendered transcript is not a token prefix of
+the cache, because the cache holds the generated stream while the chat template
+re-renders the assistant turn from its recorded thinking and tool calls. The
+fallback rule cannot help either: `Qwen35.makeCache` returns `MambaCache` for the
+24 linear-attention layers, `MambaCache` is not trimmable, so
+`canTrimPromptCache` is false and any prefix divergence rebuilds the transcript.
+
+`reused=false` is the capture window's doing: a session renders captures from its
+own copy, so a window that dropped one would leave that image in the prompt
+anyway. `ModelRuntime` records the image count of every message it hands the
+session and starts a new one when the window changes those counts, which at
+`recentCaptures: 1` is every turn. An older capture's message is dropped whole
+rather than rewritten to say its image is gone; its caption, grid and result
+line are already in the tool result above it.
+
+`thinkingEnabled` (default false) primes the reasoning block. With it on, the 4B
+generated 6,515 tokens in a single turn of the held-out form task and the small
+snapshots restate their own result lines until the budget runs out, so a turn
+that may think is a turn that may spend minutes saying nothing. Reasoning still
+appears in the transcript whenever a model produces it.
 
 ## Training
 
@@ -387,7 +432,15 @@ the identity as the run ends, so only a run recorded under that contract can be
 admitted: the trajectories already in `.data/trajectories/` have no identity
 file, `verify` refuses a run without one, and those runs never reach a ledger
 state beyond `discovered`. They are evidence about the base models, not a
-corpus. A new base starts from a new teacher set, which costs no generation:
+corpus.
+
+A corpus also carries the system prompt and the page it was collected on: the
+window, the capture and the assistant turn are stored as rendered, so a change to
+`BrowserPrompt.system` or to an example page's styling leaves the stored examples
+showing a page and a prompt the app no longer produces. Collect a fresh teacher
+set after such a change instead of training on the older bytes.
+
+A new base starts from a new teacher set, which costs no generation:
 
 ```bash
 scripts/build-app.sh                       # outside the sandbox
@@ -461,7 +514,7 @@ uses it while `candidateAssignmentProbability` is above zero.
   "Type Ada into the name field, tick the agree checkbox, then click Submit." --timeout 300
 .agents/skills/agent-browser-test/scripts/verify hello
 .agents/skills/agent-browser-test/scripts/cells \
-  --expect C3=name --expect C4=agree --expect B5=submit
+  --expect C3=#name --expect D4=label.agree --expect B6=#submit
 .agents/skills/agent-browser-test/scripts/rate 85 "Reason from the app log."
 ```
 
@@ -588,12 +641,15 @@ failure was aim and observation, not output shape: the batches were
 well-formed and it retried after the page's complaint. This is the behaviour
 the first 9B session trains against, at 47–104 s a turn with a full re-prefill
 every turn.
-- No session has been measured better than its base. The 0.8B 4-bit and 8-bit
-  adapters both lost the call schema their own bases kept, neither 2B candidate
-  ever received an evaluation, and the 4B candidate stopped after one step. The
-  4B base passes `hello-hedy` 100% once with no adapter at all. Until a paired
-  campaign returns a positive margin, a session is evidence that the training
-  step runs, not that it improves the policy.
+- No session has been measured better than its base. The first paired campaign
+  (`candidate-1796468806`, 120 steps on 40 teacher examples) returned two blind
+  comparisons, both `clear` for base and both −10 points for the candidate, in a
+  cohort where base completed the held-out form task in 6 turns (100%) and the
+  candidate never completed it (0/2 at 25%, 2 and 8 turns). Both adapters fail
+  the same way there: `move C3` then `type`, with nothing pressed, so the
+  keystrokes reach the page and the field stays empty. Until a campaign returns a
+  positive margin, a session is evidence that the training step runs, not that it
+  improves the policy.
 - The loss fits while the call schema breaks, so the next lever is the output
   contract rather than more steps. A grammar over the `act` batch, or a
   validate-and-repair retry, would stop a session from rewriting the shape it

@@ -121,7 +121,7 @@ final class AgentService {
                     maxTokens: LaunchOptions.shared.maxTokens ?? settings.maxTokens
                         ?? ModelRuntime.Configuration.defaultMaxTokens,
                     temperature: 0.2,
-                    thinking: true
+                    thinking: settings.thinkingEnabled
                 )
             )
             self.runtime = modelRuntime
@@ -497,22 +497,6 @@ final class AgentService {
     /// gets `false` must not let the process run its destructors.
     func stopTraining(grace: Duration = .seconds(3)) async -> Bool {
         await trainer?.stopAndWait(grace: grace) ?? true
-    }
-
-    func clearDebugView() {
-        entries.clearView()
-        onDebugCleared?()
-    }
-
-    func copySelectedEntry(_ entry: DebugEntry?) -> String {
-        guard let entry else { return "" }
-        var lines = ["step \(entry.step) \(entry.kind.rawValue): \(entry.summary)"]
-        if let prompt = entry.promptText { lines.append(prompt) }
-        if let thinking = entry.thinking { lines.append("thinking:\n\(thinking)") }
-        if let output = entry.output { lines.append("output:\n\(output)") }
-        if let calls = entry.toolCallsJSON { lines.append("tool calls:\n\(calls)") }
-        if let result = entry.resultText { lines.append("result:\n\(result)") }
-        return lines.joined(separator: "\n\n")
     }
 
     // MARK: - CDP Agent domain

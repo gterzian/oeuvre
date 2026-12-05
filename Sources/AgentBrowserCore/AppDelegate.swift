@@ -15,7 +15,6 @@ public enum AgentBrowserApplication {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var windowController: MainWindowController?
-    private var settingsController: SettingsWindowController?
     private var signalSources: [DispatchSourceSignal] = []
     private var isTerminating = false
 
@@ -84,17 +83,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func openSettings(_ sender: Any?) {
-        if settingsController == nil {
-            settingsController = SettingsWindowController()
-        }
-        settingsController?.showWindow(nil)
-    }
-
-    @objc func toggleDebugPanel(_ sender: Any?) {
-        windowController?.toggleDebugPanel()
-    }
-
     private func installMenu() {
         let menu = NSMenu()
 
@@ -107,30 +95,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         appMenu.addItem(.separator())
         appMenu.addItem(
-            withTitle: "Settings…",
-            action: #selector(openSettings(_:)),
-            keyEquivalent: ","
-        )
-        appMenu.addItem(.separator())
-        appMenu.addItem(
             withTitle: "Quit Agent Browser",
             action: #selector(NSApplication.terminate(_:)),
             keyEquivalent: "q"
         )
         appItem.submenu = appMenu
         menu.addItem(appItem)
-
-        let viewItem = NSMenuItem()
-        let viewMenu = NSMenu(title: "View")
-        let toggle = NSMenuItem(
-            title: "Debug Panel",
-            action: #selector(toggleDebugPanel(_:)),
-            keyEquivalent: "d"
-        )
-        toggle.keyEquivalentModifierMask = [.command, .shift]
-        viewMenu.addItem(toggle)
-        viewItem.submenu = viewMenu
-        menu.addItem(viewItem)
 
         NSApp.mainMenu = menu
     }

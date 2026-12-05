@@ -1,276 +1,218 @@
 import AppKit
 
-/// The browser agent's session history. This is the part the person cannot
-/// see anywhere else: every prompt, thought, reply, tool call, tool result and
-/// capture the loop records, newest last.
-final class DebugPanelView: NSView, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
-    var onReveal: ((URL) -> Void)?
-    var onClear: (() -> Void)?
-    var onCopy: ((DebugEntry?) -> Void)?
+/// The session transcript: every entry the loop records, newest last, with the
+/// model's thinking in full rather than a character count.
+///
+/// Nothing here is configurable. The task arrives over the `Agent` CDP domain
+/// and the settings live in `settings.json`, so the window has no input of its
+/// own: it shows the frame the agent received and what the session did.
+final class DebugPanelView: NSView {
+    private static let headerFont = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+    private static let bodyFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
 
-    private let searchField = NSSearchField()
-    private let follow = NSButton(checkboxWithTitle: "Follow", target: nil, action: nil)
-    private let clearButton = NSButton(title: "Clear", target: nil, action: nil)
-    private let copyButton = NSButton(title: "Copy", target: nil, action: nil)
-    private let revealButton = NSButton(title: "Reveal", target: nil, action: nil)
-    private let adapterLabel = NSTextField(labelWithString: "base")
-    private let table = NSTableView()
-    private let tabs = NSTabView()
-    private let promptText = NSTextView()
-    private let thinkingText = NSTextView()
-    private let outputText = NSTextView()
-    private let timingText = NSTextView()
+    private let textView = NSTextView()
+    private let scrollView = NSScrollView()
     private var entries: [DebugEntry] = []
-    private var filtered: [DebugEntry] = []
-    private var filters: [EntryKind: NSButton] = [:]
-    private var selectedEntry: DebugEntry?
+    /// How many messages the previous request carried, so a request's block can
+    /// show only what this turn added instead of repeating the whole window.
+    private var lastRequestMessageCount = 0
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
-        build()
+
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = .textBackgroundColor
+
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = true
+        textView.drawsBackground = true
+        textView.backgroundColor = .textBackgroundColor
+        textView.font = Self.bodyFont
+        textView.textContainerInset = NSSize(width: 10, height: 8)
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.textContainer?.widthTracksTextView = true
+        scrollView.documentView = textView
+
+        addSubview(scrollView)
+        NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
     }
 
     required init?(coder: NSCoder) { nil }
 
     func setEntries(_ entries: [DebugEntry]) {
         self.entries = entries
-        if ProcessInfo.processInfo.environment["AGENT_BROWSER_TRACE_LAYERS"] != nil {
-            AgentLog.write("history set \(entries.count) entries")
+        let transcript = NSMutableAttributedString()
+        var requestCount = 0
+        for entry in entries {
+            transcript.append(block(for: entry, previousRequestMessageCount: requestCount))
+            if entry.kind == .request {
+                requestCount = Self.promptMessages(entry.promptText ?? "").count
+            }
         }
-        applyFilters()
+        lastRequestMessageCount = requestCount
+        textView.textStorage?.setAttributedString(transcript)
+        scrollToEnd()
     }
 
     func append(_ entry: DebugEntry) {
-        if ProcessInfo.processInfo.environment["AGENT_BROWSER_TRACE_LAYERS"] != nil {
-            AgentLog.write("history append \(entry.kind.rawValue): \(entry.summary)")
-        }
         entries.append(entry)
-        applyFilters()
-        if follow.state == .on, selectedEntry == nil {
-            selectLast()
+        textView.textStorage?.append(
+            block(for: entry, previousRequestMessageCount: lastRequestMessageCount))
+        if entry.kind == .request {
+            lastRequestMessageCount = Self.promptMessages(entry.promptText ?? "").count
         }
+        scrollToEnd()
     }
 
-    func setAdapter(_ id: String?) {
-        adapterLabel.stringValue = id.map { "adapter: \($0)" } ?? "adapter: base"
+    /// A line with no model turn behind it: a startup failure, a status change,
+    /// or the reply that ended a task.
+    func appendNotice(_ text: String) {
+        let notice = NSMutableAttributedString()
+        notice.append(header(["session"], color: .secondaryLabelColor))
+        notice.append(body(text))
+        textView.textStorage?.append(notice)
+        scrollToEnd()
     }
 
-    private func build() {
-        let toolbar = NSStackView()
-        toolbar.orientation = .horizontal
-        toolbar.spacing = 8
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(toolbar)
+    private func scrollToEnd() {
+        textView.scrollToEndOfDocument(nil)
+    }
 
-        searchField.controlSize = .small
-        searchField.placeholderString = "Filter"
-        searchField.delegate = self
-        follow.state = .on
-        follow.controlSize = .small
-        for kind in EntryKind.allCases {
-            let button = NSButton(checkboxWithTitle: kind.rawValue, target: self, action: #selector(toggleFilter(_:)))
-            button.controlSize = .mini
-            button.state = .on
-            button.tag = EntryKind.allCases.firstIndex(of: kind) ?? 0
-            filters[kind] = button
-            toolbar.addArrangedSubview(button)
+    private func block(
+        for entry: DebugEntry,
+        previousRequestMessageCount: Int
+    ) -> NSAttributedString {
+        let block = NSMutableAttributedString()
+        block.append(headerLine(for: entry))
+        if let text = bodyText(for: entry, previousRequestMessageCount: previousRequestMessageCount) {
+            block.append(body(text))
         }
-        clearButton.target = self
-        clearButton.action = #selector(clear)
-        copyButton.target = self
-        copyButton.action = #selector(copyEntry)
-        revealButton.target = self
-        revealButton.action = #selector(reveal)
-        for button in [clearButton, copyButton, revealButton] {
-            button.controlSize = .small
-            button.bezelStyle = .rounded
-        }
-        adapterLabel.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-        adapterLabel.textColor = .secondaryLabelColor
-        toolbar.addArrangedSubview(searchField)
-        toolbar.addArrangedSubview(follow)
-        toolbar.addArrangedSubview(clearButton)
-        toolbar.addArrangedSubview(copyButton)
-        toolbar.addArrangedSubview(revealButton)
-        toolbar.addArrangedSubview(adapterLabel)
-
-        let split = NSSplitView()
-        split.isVertical = true
-        split.dividerStyle = .thin
-        split.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(split)
-        NSLayoutConstraint.activate([
-            toolbar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
-            toolbar.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -8),
-            toolbar.topAnchor.constraint(equalTo: topAnchor, constant: 6),
-            toolbar.heightAnchor.constraint(equalToConstant: 24),
-            split.leadingAnchor.constraint(equalTo: leadingAnchor),
-            split.trailingAnchor.constraint(equalTo: trailingAnchor),
-            split.topAnchor.constraint(equalTo: toolbar.bottomAnchor, constant: 4),
-            split.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
-
-        let tableScroll = NSScrollView()
-        tableScroll.hasVerticalScroller = true
-        tableScroll.borderType = .noBorder
-        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("step")))
-        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("time")))
-        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("kind")))
-        let summary = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("summary"))
-        summary.width = 420
-        table.addTableColumn(summary)
-        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("duration")))
-        table.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("tokens")))
-        table.rowHeight = 18
-        table.usesAlternatingRowBackgroundColors = true
-        table.delegate = self
-        table.dataSource = self
-        tableScroll.documentView = table
-        split.addArrangedSubview(tableScroll)
-
-        for (title, text) in [
-            ("Prompt", promptText),
-            ("Thinking", thinkingText),
-            ("Output", outputText),
-            ("Timing", timingText),
-        ] {
-            let item = NSTabViewItem(identifier: title)
-            item.label = title
-            text.isEditable = false
-            text.isRichText = false
-            text.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-            text.textContainerInset = NSSize(width: 4, height: 4)
-            let scroll = NSScrollView()
-            scroll.hasVerticalScroller = true
-            scroll.documentView = text
-            item.view = scroll
-            tabs.addTabViewItem(item)
-        }
-        split.addArrangedSubview(tabs)
-        split.setPosition(560, ofDividerAt: 0)
+        return block
     }
 
-    @objc private func toggleFilter(_ sender: NSButton) {
-        applyFilters()
-    }
-
-    func controlTextDidChange(_ notification: Notification) {
-        applyFilters()
-    }
-
-    private func applyFilters() {
-        let text = searchField.stringValue.lowercased()
-        filtered = entries.filter { entry in
-            if let button = filters[entry.kind], button.state != .on { return false }
-            if text.isEmpty { return true }
-            return entry.summary.lowercased().contains(text)
-                || entry.kind.rawValue.contains(text)
-                || (entry.output ?? "").lowercased().contains(text)
-        }
-        table.reloadData()
-        if follow.state == .on, selectedEntry == nil {
-            selectLast()
-        }
-    }
-
-    private func selectLast() {
-        guard !filtered.isEmpty else { return }
-        let row = filtered.count - 1
-        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        table.scrollRowToVisible(row)
-    }
-
-    @objc private func clear() {
-        entries.removeAll()
-        filtered.removeAll()
-        selectedEntry = nil
-        table.reloadData()
-        onClear?()
-    }
-
-    @objc private func copyEntry() {
-        onCopy?(selectedEntry)
-    }
-
-    @objc private func reveal() {
-        guard let selected = selectedEntry else { return }
-        if let path = selected.capturePath {
-            onReveal?(URL(fileURLWithPath: path).deletingLastPathComponent())
-        }
-    }
-
-    func numberOfRows(in tableView: NSTableView) -> Int { filtered.count }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let entry = filtered[row]
-        let identifier = NSUserInterfaceItemIdentifier("debug-cell")
-        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTextField
-            ?? NSTextField(labelWithString: "")
-        cell.identifier = identifier
-        cell.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
-        cell.lineBreakMode = .byTruncatingTail
-        switch tableColumn?.identifier.rawValue {
-        case "step": cell.stringValue = "\(entry.step)"
-        case "time":
-            let formatter = DateFormatter()
-            formatter.dateFormat = "HH:mm:ss.SSS"
-            cell.stringValue = formatter.string(from: entry.time)
-        case "kind":
-            cell.stringValue = entry.kind.rawValue
-            cell.textColor = color(for: entry.kind)
-        case "duration":
-            cell.stringValue = entry.duration.map { String(format: "%.2fs", $0) } ?? ""
-        case "tokens":
-            if let prompt = entry.promptTokens, let reply = entry.replyTokens {
-                cell.stringValue = "\(prompt)/\(reply)"
-            } else {
-                cell.stringValue = ""
+    /// The `[n] role: content` lines a request records, split back into
+    /// messages. A message's content holds newlines of its own, so a message
+    /// starts only where the index increments.
+    private static func promptMessages(_ prompt: String) -> [String] {
+        var messages: [String] = []
+        var expected = 1
+        var current: [String] = []
+        for line in prompt.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.hasPrefix("[\(expected)] ") {
+                if !current.isEmpty { messages.append(current.joined(separator: "\n")) }
+                current = [String(line)]
+                expected += 1
+            } else if !current.isEmpty {
+                current.append(String(line))
             }
-        default:
-            cell.stringValue = entry.summary
-            cell.textColor = .labelColor
         }
-        return cell
+        if !current.isEmpty { messages.append(current.joined(separator: "\n")) }
+        return messages
     }
 
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        let row = table.selectedRow
-        guard row >= 0, row < filtered.count else { return }
-        let entry = filtered[row]
-        selectedEntry = entry
-        promptText.string = entry.promptText ?? entry.summary
-        thinkingText.string = entry.thinking ?? ""
-        var output = entry.output ?? ""
-        if let calls = entry.toolCallsJSON, !calls.isEmpty {
-            output += "\n\nTool calls:\n\(calls)"
+    private func headerLine(for entry: DebugEntry) -> NSAttributedString {
+        var parts = ["step \(entry.step)", entry.kind.rawValue, Self.time.string(from: entry.time)]
+        if let duration = entry.duration {
+            parts.append(String(format: "%.2fs", duration))
         }
-        if let result = entry.resultText {
-            output += "\n\nResult:\n\(result)"
+        if let prompt = entry.promptTokens, let reply = entry.replyTokens {
+            parts.append("\(prompt)/\(reply) tokens")
         }
-        outputText.string = output
-        var timing: [String] = []
-        if let value = entry.timeToFirstToken { timing.append("time to first token: \(String(format: "%.2fs", value))") }
-        if let value = entry.generationTime { timing.append("generation: \(String(format: "%.2fs", value))") }
-        if let prompt = entry.promptTokens { timing.append("prompt tokens: \(prompt)") }
-        if let reply = entry.replyTokens { timing.append("reply tokens: \(reply)") }
-        if let value = entry.generationTime, value > 0, let reply = entry.replyTokens {
-            timing.append("tokens per second: \(String(format: "%.1f", Double(reply) / value))")
+        if let thinking = entry.thinking {
+            parts.append("\(thinking.count) chars")
         }
-        timingText.string = timing.joined(separator: "\n")
+        return header(parts, color: color(for: entry.kind))
+    }
+
+    private func header(_ parts: [String], color: NSColor) -> NSAttributedString {
+        NSAttributedString(
+            string: parts.joined(separator: " · ") + "\n",
+            attributes: [.font: Self.headerFont, .foregroundColor: color]
+        )
+    }
+
+    private func body(_ text: String) -> NSAttributedString {
+        NSAttributedString(
+            string: text.hasSuffix("\n") ? text : text + "\n",
+            attributes: [.font: Self.bodyFont, .foregroundColor: NSColor.labelColor]
+        )
+    }
+
+    /// Everything the entry carries, in full: the system prompt, the prepared
+    /// prompt of the turn, the model's reasoning, its output, the calls it made
+    /// and the results it read. Nothing is summarized here; the summary is only
+    /// a fallback for an entry whose own text is missing.
+    private func bodyText(
+        for entry: DebugEntry,
+        previousRequestMessageCount: Int
+    ) -> String? {
+        let text: String?
+        switch entry.kind {
+        case .systemPrompt:
+            text = entry.promptText ?? entry.summary
+        case .task, .personMessage:
+            text = entry.output ?? entry.summary
+        case .request:
+            // What this turn adds, not the whole window again: the earlier
+            // messages are already in the transcript, once, where they arrived.
+            let added = Self.promptMessages(entry.promptText ?? "")
+                .dropFirst(previousRequestMessageCount)
+            let tail = added.isEmpty
+                ? "(no message was added since the previous request)"
+                : added.joined(separator: "\n")
+            text = [entry.summary, tail].joined(separator: "\n\n")
+        case .thinking:
+            text = entry.thinking ?? entry.summary
+        case .output:
+            text = [entry.output, entry.toolCallsJSON]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+        case .toolCall:
+            text = entry.toolCallsJSON ?? entry.summary
+        case .toolResult:
+            text = entry.resultText ?? entry.summary
+        case .capture:
+            text = [entry.summary, entry.capturePath]
+                .compactMap { $0 }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+        }
+        guard let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return entry.kind == .output ? entry.summary : nil
+        }
+        return text
     }
 
     private func color(for kind: EntryKind) -> NSColor {
         switch kind {
+        case .task, .personMessage: .systemYellow
         case .request: .systemBlue
         case .thinking: .systemPurple
         case .output: .systemGreen
         case .toolCall: .systemOrange
         case .toolResult: .systemTeal
         case .capture: .systemPink
-        case .personMessage: .systemYellow
-        default: .secondaryLabelColor
+        case .systemPrompt: .secondaryLabelColor
         }
     }
+
+    private static let time: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss.SSS"
+        return formatter
+    }()
 }

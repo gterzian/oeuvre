@@ -640,6 +640,10 @@ final class AgentLoop: @unchecked Sendable {
             let batchGrid = captureService.grid
             var capture: Capture?
             var terminalFailure = false
+            // Whether a press has already been delivered in this batch, which is
+            // what lets a `type` reach the field the model meant: see
+            // `ActionPlayer.apply`.
+            var pressedInBatch = false
             for (index, action) in actions.enumerated() {
                 if isStopped {
                     cancelRemainingReceipts(
@@ -754,8 +758,12 @@ final class AgentLoop: @unchecked Sendable {
                         receipt: delivering,
                         grid: batchGrid,
                         pointer: captureService.pointer,
-                        engine: engine
+                        engine: engine,
+                        pressedInBatch: pressedInBatch
                     )
+                    if case .click = action, completed.status == .delivered {
+                        pressedInBatch = true
+                    }
                 }
                 receipts[index] = completed
                 if !persistReceipt(completed, batchID: batchID) {
