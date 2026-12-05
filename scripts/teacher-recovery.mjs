@@ -86,7 +86,7 @@ const wrong = {
 };
 const wrongStep = runTeacher("act", "--file", batchFile(1, wrong));
 const missed = wrongStep.results.find((line) => line.includes("press ")) ?? "";
-if (wrongStep.results.some((line) => line.includes("focus input#name"))) {
+if (wrongStep.results.some((line) => line.includes("focus current input#name"))) {
   console.error(`  the intentional miss focused the name field:\n    ${wrongStep.results.join("\n    ")}`);
   process.exit(1);
 }
@@ -98,7 +98,7 @@ const correction = {
   thinking: `The previous result line reported ${missed}. The press landed on nothing that takes focus, and the capture still shows an empty name field. The field is the row-3 box; B3 is inside it, so I'll move the pointer there and press, then read the result line and the next capture to confirm the caret moved into the field.`,
 };
 const correctionStep = runTeacher("act", "--file", batchFile(2, correction));
-const afterClick = requireLine(correctionStep.results, "focus input#name", "the name field focus");
+const afterClick = requireLine(correctionStep.results, "focus current input#name", "the name field focus");
 console.log(`  step 2 (correction): ${afterClick}`);
 
 const typed = {
@@ -116,7 +116,7 @@ const agreed = {
   thinking: `The previous result line reported ${afterType}, and the capture shows ${name} in the focused name field. The agreement checkbox is in row 4; B4 is on its label, so I'll move there and press, then read the focus and checked state.`,
 };
 const agreedStep = runTeacher("act", "--file", batchFile(4, agreed));
-const afterAgree = requireLine(agreedStep.results, "focus input#agree", "the agreement focus");
+const afterAgree = requireLine(agreedStep.results, "focus current input#agree", "the agreement focus");
 console.log(`  step 4: ${afterAgree}`);
 
 const submitted = {

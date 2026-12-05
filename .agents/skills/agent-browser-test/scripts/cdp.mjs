@@ -129,6 +129,21 @@ export class CDPClient {
   }
 }
 
+/** Evaluate an expression in the page and return its value. */
+export async function jsEval(client, expression) {
+  const { result, exceptionDetails } = await client.send("Runtime.evaluate", {
+    expression,
+    returnByValue: true,
+    awaitPromise: true,
+  });
+  if (exceptionDetails) {
+    throw new Error(
+      exceptionDetails.exception?.description ?? exceptionDetails.text
+    );
+  }
+  return result.value;
+}
+
 export async function listTargets(port) {
   const response = await fetch(`http://localhost:${port}/json/list`);
   if (!response.ok) {

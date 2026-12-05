@@ -116,6 +116,7 @@ mkdirSync(scratch, { recursive: true });
 // The pointer survives between runs and the previous run left it in A5. Each
 // run below ends in the same cell, so every run starts there.
 let initialCell = "A5";
+const retriedIndexes = new Set();
 
 for (let offset = 0; offset < count; offset += 1) {
   const index = startIndex + offset;
@@ -136,7 +137,21 @@ for (let offset = 0; offset < count; offset += 1) {
     thinking: `The capture shows the pointer in ${initialCell} and an empty form. The name input is the field in row 3; its painted box spans columns A to E, and B3 is a cell inside it. I'll move the pointer to B3 and press, then read the result line and the next capture to see whether the field took focus.`,
   };
   const firstStep = runTeacher("act", "--file", batchFile(scratch, `${offset}-1`, first));
-  const afterClick = requireLine(firstStep.results, "focus input#name", "the name field focus");
+  const afterClick = firstStep.results.find((line) => line.includes("focus current input#name"));
+  if (!afterClick) {
+    // The engine can answer `observation unavailable` for a batch that races
+    // the navigation the task started from, so the run is not usable as an
+    // example: stop it and try the same index once more.
+    runTeacher("stop");
+    if (retriedIndexes.has(index)) {
+      console.error(`  the name field's first press did not read:\n    ${firstStep.results.join("\n    ")}`);
+      process.exit(1);
+    }
+    retriedIndexes.add(index);
+    console.error("  the first observation was unavailable; retrying this run");
+    offset -= 1;
+    continue;
+  }
   console.log(`  step 1: ${afterClick}`);
 
   const second = {
@@ -157,7 +172,7 @@ for (let offset = 0; offset < count; offset += 1) {
     thinking: `The result line reported ${afterType}, and the capture shows ${name} painted inside the focused name field with the pointer still in B3. The agreement checkbox sits in row 4; B4 is on its box and label, so I'll move the pointer to B4 and press, then read the result line and the next capture to confirm the tick.`,
   };
   const thirdStep = runTeacher("act", "--file", batchFile(scratch, `${offset}-3`, third));
-  const afterAgree = requireLine(thirdStep.results, "focus input#agree", "the agreement focus");
+  const afterAgree = requireLine(thirdStep.results, "focus current input#agree", "the agreement focus");
   console.log(`  step 3: ${afterAgree}`);
 
   const fourth = {

@@ -207,10 +207,20 @@ function reviewSteps(record, conversation) {
     const judged = [];
     for (const action of actions) {
       if (action.type === "type" || action.type === "key") {
-        const failed = /keys went nowhere|focus none/i.test(result);
+        // The observation line reads `press <target>, focus <state> <name>
+        // age <n> ms confidence=<level>`; keys that reached no field show a
+        // `none` focus, and a batch whose focus changed while it typed is
+        // reported as an unknown outcome rather than as a success.
+        const nowhere = /focus (?:current|last-observed|unknown) none\b/i.test(result);
+        const uncertain = /key outcome unknown because focus changed/i.test(result);
+        const failed = nowhere || uncertain;
         judged.push({
           landed: !failed,
-          reason: failed ? "the keys went nowhere" : "the field took the keys",
+          reason: failed
+            ? nowhere
+              ? "the keys went nowhere"
+              : "the key outcome is unknown because focus changed"
+            : "the field took the keys",
         });
       } else if (action.type === "click" || action.type === "drag") {
         const press = result.match(/press ([^\n,]+)/i)?.[1]?.trim() ?? "";

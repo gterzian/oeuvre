@@ -63,8 +63,16 @@ improvise, when a skill cannot run.
   from formal-web's browser-debug skill; there is no other browser in the loop.
   Never reach for Chrome, Firefox or Safari to check a page.
 - The app is AppKit-headed and its CDP endpoint is the app's, so the app must
-  be running. It has to be started outside the coding agent's sandbox: MLX
-  builds its Metal kernels at run time and the sandbox blocks that.
+  be running before any run, evaluation or CDP work. It has to be started
+  outside the coding agent's sandbox and the agent cannot start it: MLX builds
+  its Metal library on first use and the sandbox cannot issue the file extension
+  the Metal compiler service needs for its frontend cache, so an in-sandbox
+  launch dies in `Unable to build metal library from source` writing
+  `monolithic_metal.pcm`. Widening the sandbox's writable paths does not fix
+  that, because the write is made by a service on the app's behalf. Give the
+  person the exact launch command, wait for it, then confirm `cdp-auth.json`
+  and the app log before driving it. A long run is detached and polled, not
+  held in one command.
 - A change to the training step is checked on `scripts/training-fixture.mjs`
   before a teacher set. Its examples are one real turn repeated, so a step's
   loss, `turn=` and `peak=` read as facts about the step rather than about the

@@ -41,6 +41,26 @@ against the mounted toolchain and keeps the compiled objects.
 
 ## Run and test
 
+The app has to be started outside the coding agent's sandbox, in a terminal of
+its own, because MLX builds its Metal library on first use: the Metal compiler
+service writes a frontend cache (`monolithic_metal.pcm` under
+`$DARWIN_USER_CACHE_DIR/dev.oeuvre.agent-browser/com.apple.metalfe`), and a
+sandboxed launch cannot issue the file extension that lets the service write
+it, so MLX stops at `Unable to build metal library from source`. A run started
+inside the sandbox may get as far as one turn on an already-warm cache and then
+trap on the next kernel variant, which is the same failure at a later point.
+
+```bash
+cd /Users/Gregory/Projects/oeuvre
+scripts/stop-app.sh
+AGENT_BROWSER_DATA_DIR=$PWD/.data \
+AGENT_BROWSER_MODEL=$HOME/Projects/Models/Qwen3.5-9B-4bit \
+  scripts/run-app-test.sh --cdp-full-access
+```
+
+For an evaluation root, point `AGENT_BROWSER_DATA_DIR` at it instead. The agent
+drives the running app over CDP.
+
 The coding agent uses the `agent-browser-test` skill in
 `.agents/skills/agent-browser-test/`. It writes a web app in the data
 directory, launches it, prompts the browser agent, verifies the app's log and
@@ -544,6 +564,30 @@ So a teacher example has to show the habit, not just the endpoint:
 
 ### Known limits
 
+- A 9B training step does not get through on this 16 GB machine. With the forty
+  verified teacher examples frozen and the session started, the first MLX call
+  failed with `[METAL] Command buffer execution failed: Caused GPU Timeout
+  Error` at `step=0`; the retry trapped inside MLX's error handler at
+  `LoRAContainer.init` (`MLX/ErrorHandler.swift:345`) and took the app down. The
+  same corpus trains on `Qwen3.5-4B-MLX-4bit` at 17–19 s a step with a 5143 MB
+  peak, so 9B is the first base whose step cost does not fit here. The window
+  is text rather than image — one 768-pixel capture is about 730 of the 2.8–4.8k
+  tokens — so shrinking captures is not the lever; the prefill and the wider
+  backward pass are.
+- The engine's helper processes can die in the middle of a session. A teacher
+  set then fails at the next `Agent.startTask` with `navigation failed: failed
+  to send navigate command: sending on a disconnected channel`, while the app
+  stays up and keeps reporting the task as running (`trainer paused … Paused
+  while an agent task runs`) with no helper in the process table. Restarting the
+  app is the recovery; the app does not re-spawn the helpers or fail the task.
+- The 9B base, on the held-out form task, pressed the agreement label, ticked
+the box, never pressed the name field, typed into nothing (`press none, focus
+current input#agree`), then submitted and read `press unknown, focus unknown
+none ... (observation unavailable)` for the next two steps and looped. The
+failure was aim and observation, not output shape: the batches were
+well-formed and it retried after the page's complaint. This is the behaviour
+the first 9B session trains against, at 47–104 s a turn with a full re-prefill
+every turn.
 - No session has been measured better than its base. The 0.8B 4-bit and 8-bit
   adapters both lost the call schema their own bases kept, neither 2B candidate
   ever received an evaluation, and the 4B candidate stopped after one step. The
