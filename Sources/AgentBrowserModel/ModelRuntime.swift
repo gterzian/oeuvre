@@ -118,15 +118,21 @@ public actor ModelRuntime {
         /// own assistant turns are not part of it: the session appends those
         /// itself, and its rendering of them need not match the transcript.
         var sent: [MessageFingerprint]
+        /// Images each of those messages carried when it was sent. The session
+        /// keeps its own copy, so a capture the window has since dropped is
+        /// still in its rendering.
+        var sentImageCounts: [Int]
 
         init(
             session: ChatSession,
             fingerprint: SessionFingerprint,
-            sent: [MessageFingerprint]
+            sent: [MessageFingerprint],
+            sentImageCounts: [Int]
         ) {
             self.session = session
             self.fingerprint = fingerprint
             self.sent = sent
+            self.sentImageCounts = sentImageCounts
         }
     }
 
@@ -365,6 +371,11 @@ public actor ModelRuntime {
     /// starts one. A session keeps the KV cache, so a turn that adds a tool
     /// result and a capture prefills those two messages rather than the whole
     /// transcript and its images.
+    ///
+    /// A window that dropped a capture's image forces a new session. The session
+    /// renders that message from its own copy, image included, so a reused one
+    /// would keep every capture the task has taken in the prompt, however
+    /// narrow `recentCaptures` is.
     private func makeStream(
         container: ModelContainer,
         systemPrompt: String,
@@ -377,9 +388,9 @@ public actor ModelRuntime {
         let messages = history.isEmpty ? [Chat.Message.user("Continue.")] : history
         // The model's own assistant turns are not part of the comparison: the
         // session appends its own rendering of them.
-        let fingerprints = messages
-            .filter { $0.role != .assistant }
-            .map(Self.fingerprint(of:))
+        let sentMessages = messages.filter { $0.role != .assistant }
+        let fingerprints = sentMessages.map(Self.fingerprint(of:))
+        let imageCounts = sentMessages.map(\.images.count)
 
         sessionLock.lock()
         defer { sessionLock.unlock() }
@@ -387,7 +398,8 @@ public actor ModelRuntime {
         if let existing = taskSession,
            existing.fingerprint == fingerprint,
            fingerprints.count > existing.sent.count,
-           Array(fingerprints.prefix(existing.sent.count)) == existing.sent
+           Array(fingerprints.prefix(existing.sent.count)) == existing.sent,
+           Array(imageCounts.prefix(existing.sentImageCounts.count)) == existing.sentImageCounts
         {
             var seen = 0
             var pending: [Chat.Message] = []
@@ -400,6 +412,7 @@ public actor ModelRuntime {
                 pending.append(message)
             }
             existing.sent = fingerprints
+            existing.sentImageCounts = imageCounts
             return (existing.session.streamDetails(to: pending), true)
         }
 
@@ -420,7 +433,8 @@ public actor ModelRuntime {
         taskSession = TaskSession(
             session: session,
             fingerprint: fingerprint,
-            sent: fingerprints
+            sent: fingerprints,
+            sentImageCounts: imageCounts
         )
         return (session.streamDetails(to: messages), false)
     }
