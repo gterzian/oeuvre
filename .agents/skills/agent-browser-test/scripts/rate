@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   currentRun,
   parseArgs,
@@ -14,10 +14,16 @@ const parsed = parseArgs(process.argv.slice(2));
 const score = Number(parsed.positional[0]);
 const justification = parsed.positional.slice(1).join(" ").trim();
 if (!Number.isFinite(score) || score < 0 || score > 100 || !justification) {
-  console.error('Usage: scripts/rate <0-100> "<justification>"');
+  console.error('Usage: scripts/rate <0-100> "<justification>" [--run <run directory>]');
   process.exit(2);
 }
-const runMeta = await currentRun();
+// A teacher set leaves every run unrated, so the current-run pointer is rarely
+// on the run being judged; naming it explicitly keeps the rating on the run the
+// operator read.
+const requestedRun = parsed.options.get("run");
+const runMeta = requestedRun
+  ? { runDir: resolve(String(requestedRun)) }
+  : await currentRun();
 if (!runMeta?.runDir) {
   console.error("No run to rate.");
   process.exit(2);

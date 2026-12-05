@@ -119,6 +119,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "automation"
 version = "0.1.0"
+source = "git+https://github.com/gterzian/formal-web?rev=468564cc3ee0192755bb19359a596137da332e8e#468564cc3ee0192755bb19359a596137da332e8e"
 dependencies = [
  "base64",
  "clap",
@@ -666,6 +667,7 @@ dependencies = [
 [[package]]
 name = "ipc"
 version = "0.1.0"
+source = "git+https://github.com/gterzian/formal-web?rev=468564cc3ee0192755bb19359a596137da332e8e#468564cc3ee0192755bb19359a596137da332e8e"
 dependencies = [
  "crossbeam-channel",
  "ipc-channel",
@@ -695,6 +697,7 @@ dependencies = [
 [[package]]
 name = "ipc_messages"
 version = "0.1.0"
+source = "git+https://github.com/gterzian/formal-web?rev=468564cc3ee0192755bb19359a596137da332e8e#468564cc3ee0192755bb19359a596137da332e8e"
 dependencies = [
  "anyrender",
  "ipc",
@@ -1439,6 +1442,7 @@ dependencies = [
 [[package]]
 name = "user_agent"
 version = "0.1.0"
+source = "git+https://github.com/gterzian/formal-web?rev=468564cc3ee0192755bb19359a596137da332e8e#468564cc3ee0192755bb19359a596137da332e8e"
 dependencies = [
  "blitz-traits",
  "crossbeam-channel",
@@ -1498,6 +1502,7 @@ dependencies = [
 [[package]]
 name = "verification"
 version = "0.1.0"
+source = "git+https://github.com/gterzian/formal-web?rev=468564cc3ee0192755bb19359a596137da332e8e#468564cc3ee0192755bb19359a596137da332e8e"
 dependencies = [
  "base64",
  "clap",
@@ -1576,6 +1581,7 @@ dependencies = [
 [[package]]
 name = "webview"
 version = "0.1.0"
+source = "git+https://github.com/gterzian/formal-web?rev=468564cc3ee0192755bb19359a596137da332e8e#468564cc3ee0192755bb19359a596137da332e8e"
 dependencies = [
  "blitz-traits",
  "ipc-channel",

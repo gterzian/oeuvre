@@ -50,7 +50,7 @@ final class SettingsWindowController: NSWindowController {
         stack.addArrangedSubview(adapterPopup)
 
         stack.addArrangedSubview(label("Model snapshot directory"))
-        modelField.placeholderString = "~/Projects/Models/Qwen3.5-2B-6bit"
+        modelField.placeholderString = "~/Projects/Models/Qwen3.5-9B-4bit"
         modelField.widthAnchor.constraint(equalToConstant: 460).isActive = true
         stack.addArrangedSubview(modelField)
 

@@ -1,31 +1,42 @@
 #!/usr/bin/env bash
+# Fetch the formal-web revision in formal-web.pin from GitHub and install the
+# three helper executables the bundle needs, then build the binding crate.
+# Nothing here needs a local formal-web checkout: Engine/Cargo.toml depends on
+# the same revision through the same URL, and --locked keeps the transitive
+# git dependencies at the revisions Engine/Cargo.lock records.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [[ ! -e formal-web/.git ]]; then
-  remote="${FORMAL_WEB_REMOTE:-https://github.com/gterzian/formal-web.git}"
-  git clone "$remote" formal-web
-  git -C formal-web checkout "$(cat formal-web.pin)"
-fi
-
-EXPECTED_FORMAL_WEB="$(cat formal-web.pin)"
-ACTUAL_FORMAL_WEB="$(git -C formal-web rev-parse HEAD)"
-if [[ "$ACTUAL_FORMAL_WEB" != "$EXPECTED_FORMAL_WEB" ]] \
-  && [[ "${AGENT_BROWSER_ALLOW_UNPINNED_FORMAL_WEB:-0}" != "1" ]]; then
-  echo "formal-web is at $ACTUAL_FORMAL_WEB; expected $EXPECTED_FORMAL_WEB from formal-web.pin" >&2
-  echo "Check out the pinned revision or set AGENT_BROWSER_ALLOW_UNPINNED_FORMAL_WEB=1 for development." >&2
+PIN="$(tr -d '[:space:]' < formal-web.pin)"
+if [[ ! "$PIN" =~ ^[0-9a-f]{40}$ ]]; then
+  echo "formal-web.pin must hold one full git revision, got '$PIN'" >&2
   exit 1
 fi
-if [[ -n "$(git -C formal-web status --short)" ]]; then
-  echo "formal-web has uncommitted changes; builds must use its pinned clean checkout" >&2
+if ! grep -q "$PIN" Engine/Cargo.toml; then
+  echo "Engine/Cargo.toml does not depend on $PIN; move its rev with formal-web.pin" >&2
   exit 1
 fi
 
-(cd formal-web && cargo build --release \
-  --bin formal-web-content \
-  --bin formal-web-net \
-  --bin formal-web-graphics)
+REMOTE="${FORMAL_WEB_REMOTE:-https://github.com/gterzian/formal-web}"
+INSTALL_ROOT=".build/formal-web"
+TARGET_DIR=".build/formal-web-target"
 
-(cd Engine && cargo build --release)
+(cd Engine && cargo build --release --locked)
 
-(cd formal-web/.agents/skills/browser-debug && npm install)
+HELPERS=(formal-web-content formal-web-net formal-web-graphics)
+PACKAGES=(content net graphics)
+for index in "${!HELPERS[@]}"; do
+  # --force because a new revision usually keeps the crate version, and cargo
+  # would otherwise call the old binary already installed.
+  cargo install "${PACKAGES[$index]}" \
+    --git "$REMOTE" --rev "$PIN" --locked \
+    --root "$INSTALL_ROOT" --target-dir "$TARGET_DIR" \
+    --force --bin "${HELPERS[$index]}"
+done
+
+for helper in "${HELPERS[@]}"; do
+  if [[ ! -x "$INSTALL_ROOT/bin/$helper" ]]; then
+    echo "missing required engine helper: $helper" >&2
+    exit 1
+  fi
+done

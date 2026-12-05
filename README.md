@@ -3,16 +3,17 @@
 An embodied browser use proof of concept: a small local model looks at a page
 as an image, acts through pointer and keyboard input, and the app shows the
 person the same frames. The harness is Swift with AppKit; formal-web is the
-engine, and MLX Swift runs Qwen3.5-2B-6bit on the Mac.
+engine, and MLX Swift runs Qwen3.5-9B-4bit on the Mac.
 
 ## Build
 
-The repository expects a clean formal-web clone at `formal-web/`; it may be a
-symlink to a shared development checkout. `scripts/setup.sh` clones it when
-missing and requires the checked-out revision to match `formal-web.pin`. Set
-`AGENT_BROWSER_ALLOW_UNPINNED_FORMAL_WEB=1` only for an intentional development
-build against another revision. The model snapshot layout defaults to
-`../Models/`.
+The engine comes from GitHub at the revision `formal-web.pin` records.
+`Engine/Cargo.toml` names that revision as a git dependency and
+`scripts/setup.sh` installs the three helper executables from the same
+revision, so a build needs no local formal-web checkout and no patch. Clone
+the engine repository only to read it or to change it, and when a change lands
+move the pin and the `rev =` values together — setup.sh fails when they
+disagree. The model snapshot layout defaults to `../Models/`.
 
 ```bash
 scripts/setup.sh
@@ -26,10 +27,10 @@ The app needs `AGENT_BROWSER_MODEL` (a local snapshot directory) and
 `scripts/run-app.sh` fills both for the development layout.
 
 `build-app.sh` signs the bundle first and then writes
-`dist/agent-browser-build.json`: the formal-web revision, whether that checkout
-was clean, the app binary and binding library hashes, and one hash per helper
-executable. It fails when a required helper is missing, so the bundle never
-ships an incomplete engine.
+`dist/agent-browser-build.json`: the formal-web revision and remote, the app
+binary and binding library hashes, and one hash per helper executable. It
+fails when a required helper is missing, so the bundle never ships an
+incomplete engine.
 
 MLX's Metal kernels are compiled as part of the build by the toolchain the
 OS mounts under `/var/run/com.apple.security.cryptexd/mnt/`. A mount gets a new
@@ -346,9 +347,67 @@ A second terminal shows the progress:
 tail -f .data/app.log        # trainer waiting|training|stopped|candidate ...
 ```
 
+The trainer also stops on its data-directory budget
+(`maxDataDirectoryMegabytes`, default 4096), so check `du -sm .data` before a
+session: a scratch clone or a discarded experiment in there reads as
+`stopped ... Data directory budget reached` rather than as a shortage of
+examples.
+
 The first step's `elapsed=` is measured from the start of the session and
 includes Metal kernel compilation, so take the difference between two
 `elapsed=` values as the cost of one example.
+
+#### The corpus a session can use
+
+A session admits a run only when the run carries a bound `run-identity.json`, a
+passing required check, a rating of at least 50 and a complete
+`step-reviews.json`, and the verifier, the rating and the review each name the
+same run, attempt and identity hash. `prompt` and `scripts/teacher.mjs` write
+the identity as the run ends, so only a run recorded under that contract can be
+admitted: the trajectories already in `.data/trajectories/` have no identity
+file, `verify` refuses a run without one, and those runs never reach a ledger
+state beyond `discovered`. They are evidence about the base models, not a
+corpus. A new base starts from a new teacher set, which costs no generation:
+
+```bash
+scripts/build-app.sh                       # outside the sandbox
+tail -f .data/app.log &                    # a second terminal
+scripts/teacher-session.mjs --count 12     # stage, run, verify, review
+```
+
+`teacher-session` leaves each run unrated so the trainer stays idle until the
+operator judges it. Rate a run with `--run` when the current-run pointer is on
+another one:
+
+```bash
+.agents/skills/agent-browser-test/scripts/rate 90 "closed on the page's own confirmation" \
+  --run .data/trajectories/<run>
+```
+
+Each teacher run contributes four assistant `act` turns and
+`trainingSessionExamples` counts turns, so ten runs is the minimum for the
+default forty and twelve leaves room for a turn the critic marks as context.
+
+#### The 9B base
+
+The training base is `Qwen3.5-9B-4bit` (5.6 GB, 32 layers, hidden size 4096,
+affine 4-bit). The choice rests on what the smaller snapshots showed: at 0.8B
+both adapters lost the call schema that their own bases kept, and a 4B base
+passes `hello-hedy` 100% once with no adapter at all. The 9B is the next step up
+in capacity, not a measured improvement. A LoRA adapter is valid only on the
+base it was trained from, so the loop, the trainer and any evaluation of it
+must load the same snapshot; `MLX_QWEN_FOUR_GDN=0`, set by
+`scripts/run-app-test.sh`, is still required for adapter use.
+
+The 9B base has no recorded session: no step cost, memory peak or decode rate.
+The 4B session (windows of 2788–3561 tokens, turns of 166–217 positions) ran
+17–19 s a step at a 5143 MB peak with `active` 2930 MB, and the 9B carries
+about twice the weights and a wider hidden size, so expect materially more of
+both on a 16 GB machine. The first session is therefore sized for one
+observation rather than for a result: forty examples, three passes, a
+checkpoint every ten steps, `candidateAssignmentProbability` at 0 so only the
+base and a pinned adapter run, and the first two `elapsed=` lines read before
+the rest of the session is planned.
 
 ### Run a fixture session
 
@@ -485,6 +544,25 @@ So a teacher example has to show the habit, not just the endpoint:
 
 ### Known limits
 
+- No session has been measured better than its base. The 0.8B 4-bit and 8-bit
+  adapters both lost the call schema their own bases kept, neither 2B candidate
+  ever received an evaluation, and the 4B candidate stopped after one step. The
+  4B base passes `hello-hedy` 100% once with no adapter at all. Until a paired
+  campaign returns a positive margin, a session is evidence that the training
+  step runs, not that it improves the policy.
+- The loss fits while the call schema breaks, so the next lever is the output
+  contract rather than more steps. A grammar over the `act` batch, or a
+  validate-and-repair retry, would stop a session from rewriting the shape it
+  was meant to reinforce; another pass over the same forty examples is what
+  broke it.
+- Runs recorded before the identity contract cannot be migrated. They carry no
+  `run-identity.json`, and `verify` refuses such a run, so the corpus is
+  regenerated rather than re-verified: every record in the current ledger sits
+  at `discovered`, and no example has reached `consumed` under these rules. A
+  `rebind` command could hash an old run's own record and conversation and
+  adopt it, and is deliberately absent: it would let an operator bless a run
+  that was edited afterwards, which is what the identity binding exists to
+  prevent.
 - The task-local navigation veto has no end-to-end test. The policy rules are
   unit-tested on both sides of the ABI and the callback now returns a refusal,
   but no run has started on one site and followed a link into another under
@@ -537,9 +615,9 @@ So a teacher example has to show the habit, not just the endpoint:
   account: press a cell centre in a teacher batch and read the `press`/`focus`
   result lines. The harness records those events itself rather than asking the
   page. These are `formal-web` gaps, not the harness's contract: fix them in
-  `formal-web/` with an engine test, and delete the harness workaround once the
-  engine provides the API. A workaround that remains is temporary and recorded
-  here as such.
+  the engine repository with an engine test, and delete the harness workaround
+  once the engine provides the API. A workaround that remains is temporary and
+  recorded here as such.
 - `verify`'s `language` check reads the trajectory: every `act`'s thought and
   note must name the cell it moves to and the control the previous result line
   reported, and the final report must name the page's confirmation. A run that
@@ -587,5 +665,5 @@ So a teacher example has to show the habit, not just the endpoint:
 
 The app builds and the test skill is in place. The first launch, the model
 warm-up and a full run need a session outside the sandbox: MLX builds its
-Metal library on first use, and the formal-web helper processes need their
-Mach bootstrap environment. See `formal-web/AGENTS.md` for the sandbox note.
+Metal library on first use, and the engine's helper processes need their Mach
+bootstrap environment. See formal-web's `AGENTS.md` for the sandbox note.

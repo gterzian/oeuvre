@@ -78,7 +78,7 @@ it.
 
 ## Agent loop
 
-The loop is Swift code. It runs Qwen3.5-2B-6bit through MLX Swift, with an
+The loop is Swift code. It runs Qwen3.5-9B-4bit through MLX Swift, with an
 optional LoRA adapter chosen in settings. The conversation is rendered through
 the model's chat template together with the browser tool declarations. The
 loop parses tool calls, asks the harness to apply them, appends the results and
@@ -200,7 +200,7 @@ pins the adapter for the run.
 
 ## Local model and fine-tuning loop
 
-The model is Qwen3.5-2B-6bit. The app adds MLX Swift and can train through
+The model is Qwen3.5-9B-4bit. The app adds MLX Swift and can train through
 LoRA. Training is enabled with `--training`, which the test skill passes when
 `AGENT_BROWSER_TRAINING` is set.
 
@@ -275,10 +275,17 @@ step; that text is the reasoning half of the example. A teacher conversation is
 marked `teacher`, so its rating supplies examples without moving the
 active/candidate comparison.
 
-The trainer watches the trajectories directory. It freezes each admitted
-example and its capture bytes before taking the first step, and yields after
-the current step when a task starts. A session starts when at
-least `trainingSessionExamples` new examples exist, trains them
+The trainer watches the trajectories directory. An example is admitted only
+from a completed run that carries a bound `run-identity.json`, a passing
+required check, a rating of at least 50 and a complete `step-reviews.json`, and
+the verifier, the rating and the review each name the same run, attempt and
+identity hash; anything less is recorded as rejected rather than partly used.
+A run recorded before that contract has no identity file and cannot be
+admitted, because the verifier refuses such a run too.
+
+It freezes each admitted example and its capture bytes before taking the first
+step, and yields after the current step when a task starts. A session starts
+when at least `trainingSessionExamples` new examples exist, trains them
 `trainingPasses` times — one optimizer update per example per pass — and
 records them as consumed, so a session revisits its own set and an earlier set
 is never collected again. A pass is cheap against the cost of verifying more
@@ -446,8 +453,11 @@ a `--data-dir` argument nor `AGENT_BROWSER_DATA_DIR`.
 ## Repository and embedding
 
 The Swift app, binding crate, build scripts, test skill and this document live
-in this repository. `formal-web/` is a local clone of formal-web at the pin in
-`formal-web.pin`; version control ignores it. The binding crate depends on the
+in this repository. The engine is a git dependency at the revision in
+`formal-web.pin`, and the CDP client the test skill drives lives in
+`.agents/skills/agent-browser-test/scripts/cdp.mjs`, vendored from the engine
+repository's browser-debug skill and rewritten on Node's built-in `WebSocket`
+so the skill needs no installed package. The binding crate depends on the
 `webview` package, and the build copies the helper executables into the app
 bundle's resources. The engine receives that directory as
 `extensions_directory`.
@@ -458,8 +468,8 @@ lets the embedder register a domain and emit events on it; the `Input` domain
 delivers key and text events; `Runtime.callFunctionOn`, `DOM.getBoxModel` and
 `DOM.getContentQuads` answer; pointer down/up produce a trusted DOM click.
 `formal-web.pin` names the pushed formal-web revision that carries these
-changes; a build uses a clean checkout at that revision without an additional
-patch.
+changes; the binding crate and the helpers both resolve from it, and a build
+adds no patch of its own.
 
 ## Open questions
 
@@ -478,6 +488,8 @@ patch.
   the linear-attention state per position is the only term the backward pass
   keeps? Turns of 166 to 218 positions peak between 4.6 and 5.5 GB.
 - How many rated runs before the model completes the easy starter tasks?
+- What does one 9B step cost, and does a 9B session keep the call schema the
+  smaller sessions lost?
 - Which selection rules and hyperparameters give the largest gain?
 - How many evaluation runs and which margin make a reliable promotion?
 - Which share of older examples keeps earlier skills from fading?

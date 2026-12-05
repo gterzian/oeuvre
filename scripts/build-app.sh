@@ -13,12 +13,13 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/engine"
 cp "$PRODUCTS/agent-browser" "$APP/Contents/MacOS/agent-browser"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 HELPERS=(formal-web-content formal-web-net formal-web-graphics)
+HELPER_DIR=".build/formal-web/bin"
 for helper in "${HELPERS[@]}"; do
-  if [[ ! -x "formal-web/target/release/$helper" ]]; then
+  if [[ ! -x "$HELPER_DIR/$helper" ]]; then
     echo "missing required engine helper: $helper" >&2
     exit 1
   fi
-  cp "formal-web/target/release/$helper" "$APP/Contents/Resources/engine/$helper"
+  cp "$HELPER_DIR/$helper" "$APP/Contents/Resources/engine/$helper"
 done
 for bundle in "$PRODUCTS"/*.bundle; do
   [[ -e "$bundle" ]] || continue
@@ -27,14 +28,14 @@ for bundle in "$PRODUCTS"/*.bundle; do
 done
 
 codesign --force --deep --sign - "$APP"
-FORMAL_WEB_REVISION="$(git -C formal-web rev-parse HEAD)"
-FORMAL_WEB_STATUS="$(git -C formal-web status --porcelain)"
+FORMAL_WEB_REVISION="$(tr -d '[:space:]' < formal-web.pin)"
+FORMAL_WEB_REMOTE="${FORMAL_WEB_REMOTE:-https://github.com/gterzian/formal-web}"
 ENGINE_BINARY_SHA256="$(shasum -a 256 "$APP/Contents/MacOS/agent-browser" | awk '{print $1}')"
 BINDING_LIBRARY_SHA256="$(shasum -a 256 Engine/target/release/libagent_browser_engine.a | awk '{print $1}')"
 {
   printf '{\n'
   printf '  "formalWebRevision": "%s",\n' "$FORMAL_WEB_REVISION"
-  printf '  "formalWebClean": %s,\n' "$([[ -z "$FORMAL_WEB_STATUS" ]] && echo true || echo false)"
+  printf '  "formalWebRemote": "%s",\n' "$FORMAL_WEB_REMOTE"
   printf '  "engineBinarySHA256": "%s",\n' "$ENGINE_BINARY_SHA256"
   printf '  "bindingLibrarySHA256": "%s",\n' "$BINDING_LIBRARY_SHA256"
   printf '  "helpers": {\n'

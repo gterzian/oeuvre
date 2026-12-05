@@ -23,7 +23,7 @@ export const trajectoriesRoot = join(dataRoot, "trajectories");
 export const currentFile = join(dataRoot, "current-run.json");
 export const cdpAuthFile = join(dataRoot, "cdp-auth.json");
 export const cdpPort = Number(process.env.AGENT_BROWSER_CDP_PORT ?? 9222);
-export const formalWebSkill = join(repoRoot, "formal-web", ".agents", "skills", "browser-debug", "scripts", "cdp.mjs");
+export const cdpClientPath = join(here, "cdp.mjs");
 
 export function environmentDir(name) {
   const value = String(name);
@@ -311,7 +311,7 @@ export async function setCurrentRun(value) {
 }
 
 export async function connectCDP() {
-  const module = await import(formalWebSkill);
+  const module = await import(cdpClientPath);
   const client = await module.connect(cdpPort);
   const metadata = await readJSON(cdpAuthFile);
   if (!metadata || metadata.port !== cdpPort || typeof metadata.token !== "string"
@@ -413,7 +413,7 @@ export async function ensureApp() {
   const log = join(dataRoot, "app.log");
   await mkdir(dataRoot, { recursive: true });
   const model = process.env.AGENT_BROWSER_MODEL
-    || join(homedir(), "Projects", "Models", "Qwen3.5-2B-6bit");
+    || join(homedir(), "Projects", "Models", "Qwen3.5-9B-4bit");
   const training = Boolean(process.env.AGENT_BROWSER_TRAINING);
 
   // LaunchServices starts the app outside this sandbox. That matters for
@@ -451,7 +451,7 @@ export async function ensureApp() {
   ];
   if (training) args.push("--training");
   const appEnvironment = { ...process.env };
-  const developmentExtensions = join(repoRoot, "formal-web", "target", "release");
+  const developmentExtensions = join(repoRoot, ".build", "formal-web", "bin");
   if (!appEnvironment.AGENT_BROWSER_EXTENSIONS && existsSync(developmentExtensions)) {
     appEnvironment.AGENT_BROWSER_EXTENSIONS = developmentExtensions;
   }

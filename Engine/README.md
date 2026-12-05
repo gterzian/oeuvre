@@ -13,8 +13,12 @@ callbacks arrive as commands too. Do not add a blocking wait or a shared
 mutable struct to this crate.
 
 The crate depends on the `webview`, `automation` and `ipc_messages` packages of
-the local formal-web clone. The app links the release static library; the
-helpers are copied into the bundle by `scripts/build-app.sh`.
+the formal-web revision in `formal-web.pin`, taken as git dependencies through
+the URL in `Cargo.toml`. The app links the release static library; the helpers
+`scripts/setup.sh` installs from the same revision are copied into the bundle
+by `scripts/build-app.sh`. `Cargo.lock` is what holds the transitive git
+dependencies — the engine declares blitz as a branch — so builds pass
+`--locked` and a pin move refreshes the lock with the rev.
 
 The crate owns the browser policy that gates what the harness may reach. It
 reads `AGENT_BROWSER_DATA_DIR`, `AGENT_BROWSER_ALLOWED_FILE_ROOTS`,

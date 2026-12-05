@@ -1,8 +1,10 @@
 # Scripts
 
-- `setup.sh` checks that formal-web is a clean checkout at the revision in
-  `formal-web.pin`, builds the three helper executables and the binding crate,
-  and installs the CDP client's `ws` dependency in the formal-web clone.
+- `setup.sh` reads the revision in `formal-web.pin`, checks that
+  `Engine/Cargo.toml` depends on that same revision, builds the binding crate
+  and installs the three helper executables from it into `.build/formal-web/`.
+  It needs the network the first time and nothing else: there is no local
+  formal-web checkout to keep clean or to patch.
 - `build-app.sh` builds the Swift app and assembles `dist/Agent Browser.app`,
   including the helper executables and the MLX resource bundles.
 - `run-app.sh` runs the development bundle with the model and extension
@@ -11,7 +13,9 @@
   from one instance.
 - `smoke-test.sh` installs `examples/hello` into the data directory, stops any
   old app, and runs one inference task through `launch`, `prompt` and
-  `verify`. It does not enable training.
+  `verify`. It does not enable training, and it pins the smallest snapshot
+  (Qwen3.5-2B-6bit) on purpose: it checks the harness, and the training base
+  costs minutes a turn.
 - `training-fixture.mjs` writes a scratch data directory whose trajectories are
   copies of one real assistant turn, so a change to the training step can be
   exercised on a few examples before a teacher set. Every step then presents
@@ -21,7 +25,9 @@
 - `teacher-session.mjs` drives `teacher.mjs` over a list of names: it stages one
   environment per name, runs the same four batches through the app, quotes each
   step's real result line into the next step's thinking, verifies the run and
-  leaves it unrated so nothing trains until an operator rates it. The task is
+  leaves it unrated so nothing trains until an operator rates it. Every run
+  ends with a bound `run-identity.json` and a mechanical `step-reviews.json`,
+  which is what the trainer's admission contract requires. The task is
   asked in rotating paraphrases, so the set carries more than one instruction
   shape, and the environment's checks include the required `language` check.
   The name list and batch texts live in the script; `--count` and

@@ -674,12 +674,12 @@ final class AgentService {
             if FileManager.default.fileExists(atPath: url.path) { return url }
         }
         let candidates = [
-            Bundle.main.resourceURL?.appendingPathComponent("Models/Qwen3.5-2B-6bit"),
+            Bundle.main.resourceURL?.appendingPathComponent("Models/Qwen3.5-9B-4bit"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("../Models/Qwen3.5-2B-6bit")
+                .appendingPathComponent("../Models/Qwen3.5-9B-4bit")
                 .standardizedFileURL,
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("Models/Qwen3.5-2B-6bit")
+                .appendingPathComponent("Models/Qwen3.5-9B-4bit")
                 .standardizedFileURL,
         ].compactMap { $0 }
         for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
@@ -689,7 +689,7 @@ final class AgentService {
             domain: "agent-browser",
             code: 1,
             userInfo: [NSLocalizedDescriptionKey:
-                "No model snapshot. Set AGENT_BROWSER_MODEL to the Qwen3.5-2B-6bit directory."]
+                "No model snapshot. Set AGENT_BROWSER_MODEL to the Qwen3.5-9B-4bit directory."]
         )
     }
 
@@ -701,9 +701,9 @@ final class AgentService {
         let candidates = [
             Bundle.main.resourceURL?.appendingPathComponent("engine"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("formal-web/target/debug"),
+                .appendingPathComponent(".build/formal-web/bin"),
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                .appendingPathComponent("formal-web/target/release"),
+                .appendingPathComponent(".build/formal-web-target/release"),
         ].compactMap { $0 }
         for candidate in candidates where FileManager.default.fileExists(atPath: candidate.path) {
             return candidate
@@ -712,7 +712,7 @@ final class AgentService {
             domain: "agent-browser",
             code: 2,
             userInfo: [NSLocalizedDescriptionKey:
-                "No engine helpers. Build formal-web or set AGENT_BROWSER_EXTENSIONS."]
+                "No engine helpers. Run scripts/setup.sh or set AGENT_BROWSER_EXTENSIONS."]
         )
     }
 }

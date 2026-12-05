@@ -1,14 +1,15 @@
 # AGENTS.md
 
-This repository is the agent browser: a Swift/AppKit harness around a local
-`formal-web/` clone and an MLX model runtime. `formal-web/AGENTS.md` and
-`formal-web/SKILLS.md` are part of this repository's guidance — read them
-first and follow them. Their Rust-, cargo-, WPT- and vendor-specific rules
-apply to the `formal-web/` clone; the general rules (scope, file boundaries,
-documentation chain, naming, logging, dead code, end-of-task flow) apply to
-every file here and are restated below so a task that never opens formal-web
-still has them. When the two disagree, `formal-web/AGENTS.md` owns the general
-rule and this file owns what is specific to the harness.
+This repository is the agent browser: a Swift/AppKit harness around the
+formal-web engine, taken from GitHub at the revision `formal-web.pin` records,
+and an MLX model runtime. formal-web's `AGENTS.md` and `SKILLS.md` are part of
+this repository's guidance — read them first and follow them; clone the engine
+repository where you need to read or change it. Their Rust-, cargo-, WPT- and
+vendor-specific rules apply to that repository; the general rules (scope, file
+boundaries, documentation chain, naming, logging, dead code, end-of-task flow)
+apply to every file here and are restated below so a task that never opens
+formal-web still has them. When the two disagree, formal-web's `AGENTS.md` owns
+the general rule and this file owns what is specific to the harness.
 
 ## Rule Number One
 
@@ -35,9 +36,9 @@ directories — needs explicit approval before a write, move or delete.
 Read from general to specific before touching code:
 
 1. `AGENTS.md` (this file).
-2. `formal-web/AGENTS.md` when the task touches the engine, the helpers or
-   the CDP surface, plus the `README.md` of every directory from
-   `formal-web/` down to the files you change.
+2. formal-web's `AGENTS.md` when the task touches the engine, the helpers or
+   the CDP surface, plus the `README.md` of every directory from the engine
+   repository's root down to the files you change.
 3. `SKILLS.md` before running or changing a skill.
 
 There is exactly one `AGENTS.md` per repository; every other directory
@@ -50,17 +51,17 @@ remaining work, and dead ends for currently-unfixed issues; nothing else.
 
 ## Skills
 
-Skills live in `.agents/skills/` and follow the conventions in
-`formal-web/SKILLS.md`. `agent-browser-test` runs the end-to-end tests of the
+Skills live in `.agents/skills/` and follow the conventions in formal-web's
+`SKILLS.md`. `agent-browser-test` runs the end-to-end tests of the
 agent browser; read its `SKILL.md` before using it and report, rather than
 improvise, when a skill cannot run.
 
 ## Verification
 
 - Build and run the app, then verify through the repo's own browser. CDP work
-  uses `formal-web/.agents/skills/browser-debug` (`browser.mjs`, `cdp.mjs`);
-  there is no other browser in the loop. Never reach for Chrome, Firefox or
-  Safari to check a page.
+  uses `.agents/skills/agent-browser-test/scripts/cdp.mjs`, the client vendored
+  from formal-web's browser-debug skill; there is no other browser in the loop.
+  Never reach for Chrome, Firefox or Safari to check a page.
 - The app is AppKit-headed and its CDP endpoint is the app's, so the app must
   be running. It has to be started outside the coding agent's sandbox: MLX
   builds its Metal kernels at run time and the sandbox blocks that.
@@ -108,20 +109,23 @@ keep only toggles that serve ongoing diagnosis (`AGENT_BROWSER_GRID`,
 
 ## formal-web
 
-- `formal-web/` is a local clone at the revision the pin records. Change
-  formal-web there when a task needs it, and verify the change with the
-  agent-browser-test skill.
-- A task that changed formal-web ends with the change committed and pushed in
-  the formal-web repository and `formal-web.pin` moved to the pushed commit.
-  The harness builds only from a clean checkout at that pin, and fresh checkouts
-  need no separate patch.
+- The engine is a git dependency: `Engine/Cargo.toml` names the revision in
+  `formal-web.pin`, and `scripts/setup.sh` installs the helper binaries from
+  the same revision. There is no local checkout in the build path, so keep the
+  three `rev =` values and the pin in step; setup.sh fails when they disagree.
+- An engine change is made in a clone of that repository and verified there
+  with its own tests and, once the harness moves, with the agent-browser-test
+  skill. The change ends with the commit pushed, `formal-web.pin` moved to the
+  pushed commit, `Engine/Cargo.toml` moved with it, and `Engine/Cargo.lock`
+  refreshed so the transitive git dependencies (blitz, ipc-channel, anyrender)
+  keep the revisions the engine was tested against.
 - Read the AppKit embedder before adding to the binding. The embedding API is
   asynchronous and message-passing; do not add blocking waits or shared
   mutable state to the Rust side.
-- An engine limitation met while working here is fixed in `formal-web/`, with
-  an engine test, rather than worked around in the harness. A harness-side
-  workaround is temporary while the engine fix is in flight, and the README
-  records it as an engine gap, not as the intended contract.
+- An engine limitation met while working here is fixed in the engine
+  repository, with an engine test, rather than worked around in the harness. A
+  harness-side workaround is temporary while the engine fix is in flight, and
+  the README records it as an engine gap, not as the intended contract.
 
 ## Swift
 

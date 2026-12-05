@@ -67,7 +67,9 @@ copies `trace.js` next to the page, and `prompt` reads
    wrong control: it reads the before and after captures and the result line,
    and marks the turn `train: false` when the next step corrects it.
 10. Rate the run: `scripts/rate <score> "<justification>"`. Give a score from
-   0 to 100. Completion of the task, judged from the app log, earns most of
+   0 to 100. Pass `--run <run directory>` when the current-run pointer is on
+   another run, which is the case for a teacher set, since it leaves every run
+   unrated. Completion of the task, judged from the app log, earns most of
    the points. Directedness earns the rest, and within it a run that reached
    the goal by reading the page — the result line, the field's value, the
    checked state — scores above one that reached it by trying things in order.
@@ -84,3 +86,8 @@ copies `trace.js` next to the page, and `prompt` reads
    trainer-isolated evidence and only the blind frames may move its record.
 11. Read the report. Failed checks point to log lines. Change the web app,
     the checks or the agent browser, and run again from launch.
+
+A run reaches the trainer only with its `run-identity.json`, a passing required
+check, a rating of 50 or more and a complete `step-reviews.json`. That means a
+run recorded before the identity contract cannot be trained on, and a run whose
+identity the verifier refused is not a corpus entry however good its log looks.
