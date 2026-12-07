@@ -42,6 +42,10 @@ struct StoredMessage: Codable, Sendable {
     /// chat template receives as a `<think>` block.
     var thinking: String? = nil
     var timestamp: Date = Date()
+    /// The task message is the run's reference frame: it keeps the initial
+    /// screenshot while the capture window trims older result screenshots.
+    /// Optional so a conversation written before the field existed still loads.
+    var pinned: Bool? = nil
 
     func chatMessage() -> Chat.Message {
         let images = imagePaths.map { UserInput.Image.url(URL(fileURLWithPath: $0)) }
@@ -53,7 +57,16 @@ struct StoredMessage: Codable, Sendable {
                 : "<think>\n\(reasoning)\n</think>\n\n\(content)"
             return .assistant(rendered, toolCalls: toolCalls?.map { $0.toolCall() })
         case "tool":
-            return .tool(content, id: toolCallID, name: toolName)
+            // A mobile tool message carries the screenshot its action produced;
+            // the chat template renders that inside the tool response.
+            return Chat.Message(
+                role: .tool,
+                content: content,
+                images: images,
+                tool: (toolCallID != nil || toolName != nil)
+                    ? .result(id: toolCallID ?? "", name: toolName)
+                    : nil
+            )
         case "system":
             return .system(content, images: images)
         default:
@@ -94,6 +107,9 @@ struct ConversationRecord: Codable, Sendable {
     /// the model without inventing a result the page never produced.
     var teacher: Bool = false
     var systemPrompt: String
+    /// The vocabulary the run was started under. Recorded so a resumed run
+    /// keeps the protocol it began with.
+    var agentProtocol: AgentProtocol? = nil
     var status: TaskStatus = .running
     var messages: [StoredMessage] = []
     var steps: [StepRecord] = []
@@ -161,6 +177,7 @@ extension ConversationRecord {
             try container.decodeIfPresent(Bool.self, forKey: .adapterExplicit) ?? false
         teacher = try container.decodeIfPresent(Bool.self, forKey: .teacher) ?? false
         systemPrompt = try container.decode(String.self, forKey: .systemPrompt)
+        agentProtocol = try container.decodeIfPresent(AgentProtocol.self, forKey: .agentProtocol)
         status = try container.decodeIfPresent(TaskStatus.self, forKey: .status) ?? .running
         messages = try container.decodeIfPresent([StoredMessage].self, forKey: .messages) ?? []
         steps = try container.decodeIfPresent([StepRecord].self, forKey: .steps) ?? []
@@ -187,7 +204,7 @@ extension ConversationRecord {
 
     private enum CodingKeys: String, CodingKey {
         case version, id, task, siteLabel, seed, adapterID, adapterExplicit
-        case teacher, systemPrompt
+        case teacher, systemPrompt, agentProtocol
         case status, messages, steps, finalReply, lastURL, createdAt, updatedAt
         case stepCount, turnCount, actionCount, taskStartedAt, actionBatches, sessionFingerprint
         case navigationScope, grid, viewport
@@ -364,9 +381,25 @@ struct ConversationWindow {
     ) -> [StoredMessage] {
         let captureIndices = messages.indices.filter { messages[$0].isCapture }
         let carried = Set(captureIndices.suffix(max(0, recentCaptures)))
-        return messages.enumerated()
-            .filter { index, message in !message.isCapture || carried.contains(index) }
-            .map(\.element)
+        var result: [StoredMessage] = []
+        for (index, message) in messages.enumerated() {
+            guard message.isCapture else {
+                result.append(message)
+                continue
+            }
+            if carried.contains(index) || message.pinned == true {
+                result.append(message)
+                continue
+            }
+            // A tool message is the action's result, not a frame holder: the
+            // transcript needs its text, so only its images go.
+            if message.role == "tool" {
+                var stripped = message
+                stripped.imagePaths = []
+                result.append(stripped)
+            }
+        }
+        return result
     }
 
     /// Synchronous compatibility for the trainer's immutable extraction path.

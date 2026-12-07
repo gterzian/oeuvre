@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Accept terms</title>
+<style>
+  body { font-family: -apple-system, Helvetica, Arial, sans-serif; margin: 0; padding: 28px; color: #1a1a1a; background: #f6f7f9; }
+  main { max-width: 760px; margin: 0 auto; background: #fff; border: 1px solid #d9dde3; border-radius: 14px; padding: 28px; }
+  h1 { font-size: 30px; margin: 0 0 12px; }
+  p { font-size: 20px; line-height: 1.5; color: #333; margin: 0 0 22px; }
+  .accept { display: flex; align-items: center; gap: 14px; font-size: 22px; padding: 16px; border: 1px solid #c9ced6; border-radius: 10px; margin-bottom: 18px; }
+  #terms { width: 26px; height: 26px; }
+  button { width: 100%; font-size: 22px; padding: 16px; border: 0; border-radius: 10px; background: #1f5fbf; color: #fff; cursor: pointer; }
+  #result { font-size: 20px; margin-top: 18px; min-height: 26px; }
+  #result.ok { color: #146c2e; font-weight: 600; }
+  #result.bad { color: #a11919; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Terms of service</h1>
+  <p>By accepting, you agree to use this page only for the demo task. The checkbox and the button below are the only controls.</p>
+  <label class="accept" for="terms"><input id="terms" type="checkbox"> I accept the terms</label>
+  <button id="submit" type="button">Accept and continue</button>
+  <div id="result">Nothing accepted yet.</div>
+</main>
+<script src="trace.js"></script>
+<script>
+  const terms = document.getElementById("terms");
+  const submit = document.getElementById("submit");
+  const result = document.getElementById("result");
+
+  terms.addEventListener("click", () => {
+    // formal-web delivers the checkbox click but not a `change` event, so the
+    // page reads `checked` directly and never gates the button on `disabled`.
+    trace("terms_checked", { checked: terms.checked });
+  });
+
+  submit.addEventListener("click", () => {
+    if (!terms.checked) {
+      trace("accept_rejected");
+      result.className = "bad";
+      result.textContent = "Accept the terms first.";
+      return;
+    }
+    trace("task_completed", { accepted: true });
+    result.className = "ok";
+    result.textContent = "Terms accepted. Confirmation ACCEPT-7.";
+  });
+</script>
+</body>
+</html>

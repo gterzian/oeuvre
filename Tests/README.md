@@ -6,7 +6,9 @@ end-to-end checks are the skills in `.agents/skills/`.
 
 - `AgentBrowserModelTrainingTests/` is the Swift test target declared in
   `Package.swift`. `BrowserContractTests.swift` covers the pointer, grid,
-  navigation scope, budget and adapter contracts; `TrainingTests.swift` covers
+  navigation scope, budget and adapter contracts; `MobileContractTests.swift`
+  covers the `mobile_use` argument reader, the 999-point map, and the
+  screenshot-on-the-tool-message window rule; `TrainingTests.swift` covers
   dataset hashing, training target boundaries, and the Adam and MLX random state
   a resume restores; `PreparedInputSplittingTests.swift` covers the carve that
   decides whether a warm prompt cache can be extended, including every boundary

@@ -1,0 +1,20 @@
+{
+  "threshold": 0.8,
+  "checks": [
+    {
+      "kind": "entry",
+      "name": "task_completed",
+      "required": true,
+      "weight": 80,
+      "data": {
+        "accepted": true
+      }
+    },
+    {
+      "kind": "budget",
+      "required": false,
+      "weight": 20,
+      "maxSteps": 10
+    }
+  ]
+}

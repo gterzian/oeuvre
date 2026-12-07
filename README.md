@@ -118,6 +118,56 @@ added, so the window does not repeat the whole window once per turn — the earl
 messages are already in the transcript where they arrived. Startup failures and
 the reply that ends a task appear as `session` lines.
 
+## Protocols
+
+A task runs under one action vocabulary, selected by `agentProtocol` in
+`settings.json`, `--protocol desktop|mobile`, or `AGENT_BROWSER_PROTOCOL`. The
+default is `desktop`, the grid-and-pointer contract described below.
+
+`mobile` runs an OpenMobile-2 snapshot under the `mobile_use` contract it was
+trained on. The system prompt is that snapshot's prompt verbatim, kept in
+`Sources/AgentBrowserCore/Resources/MobilePrompt.txt` and read from the app
+bundle; it declares the tool itself, so the runtime passes no separate tool
+spec and the template renders the declaration once. The screenshot is the bare composed page without the
+grid or pointer, resized to 999 points on its longest edge; the model's
+coordinates are read in a 999 by 999 screen and map proportionally to the
+viewport, so a 16:9 page and a square one use the same normalized space. The
+initial screenshot rides on the first user message, and every result's
+screenshot rides on its tool message, because that is where the prompt says the
+environment puts it; `StoredMessage.chatMessage` renders tool images inside the
+tool response. The conversation window keeps an older tool message's text while
+stripping only its image, and the task message is pinned so the initial
+screenshot survives trimming and the task text is never dropped.
+
+The eight actions map onto the UI events the engine delivers:
+
+| `mobile_use` | delivered |
+| --- | --- |
+| `click` | pointer move, down and up at the mapped point |
+| `long_press` | pointer down, hold for `time`, pointer up |
+| `swipe` | pointer drag from `coordinate` to `coordinate2` |
+| `type` | keyboard events, after the same focus check the desktop `type` uses |
+| `answer` | recorded in the tool result; the task continues |
+| `system_button` Back | `history.back()`, because the engine has no back input |
+| `system_button` Home / Menu / Enter | the Home, Escape and Enter keys |
+| `wait` | a wait of `time` seconds |
+| `terminate` | closes the task `success` as finished or `failure` as stopped |
+
+`answer` does not end a task: the prompt asks for `terminate` to close it. The
+report is the terminate call's status, since that call carries no text.
+
+The converted snapshot comes from `scripts/convert-model.sh`, which runs
+mlx-vlm's converter over a local Hugging Face snapshot:
+
+```bash
+scripts/convert-model.sh \
+  "$HOME/Projects/Models/OpenMobile-2-9B" \
+  "$HOME/Projects/Models/OpenMobile-2-9B-4bit"
+AGENT_BROWSER_MODEL=$HOME/Projects/Models/OpenMobile-2-9B-4bit \
+AGENT_BROWSER_PROTOCOL=mobile \
+  scripts/run-app-test.sh --cdp-full-access
+```
+
 ## The pointer
 
 The agent has one pointer, and it is the body it moves around the page. It has

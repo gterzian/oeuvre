@@ -168,7 +168,26 @@ final class AgentLoop: @unchecked Sendable {
                     AppPaths.adapters.appendingPathComponent(id, isDirectory: true)
                 }
             )
-            if !resume || record.messages.last?.isCapture != true {
+            if agentProtocol == .mobile {
+                // The mobile prompt puts the initial screenshot in the first
+                // user message, together with the task, rather than in a
+                // separate capture turn.
+                let hasInitialScreenshot = record.messages.contains {
+                    $0.role == "user" && $0.step == 0 && !$0.imagePaths.isEmpty
+                }
+                if !hasInitialScreenshot {
+                    let capture = await captureService.captureAfterActions(step: 0)
+                    if let taskMessage = conversation.current.messages.first(where: {
+                        $0.role == "user" && $0.step == 0
+                    }), attachCapture(capture, to: taskMessage.id, step: 0) == nil {
+                        throw StorageError.operation(
+                            "attach the initial screenshot",
+                            path: conversation.directory.path,
+                            reason: "the capture could not be written"
+                        )
+                    }
+                }
+            } else if !resume || record.messages.last?.isCapture != true {
                 let capture = await captureService.captureAfterActions(step: 0)
                 try appendCapture(capture, step: 0, resultText: "Initial capture.")
             }
@@ -208,7 +227,7 @@ final class AgentLoop: @unchecked Sendable {
                     try await runtime.promptTokenCount(
                         systemPrompt: record.systemPrompt,
                         history: ModelRuntime.PromptHistory(messages),
-                        tools: BrowserPrompt.tools
+                        tools: agentProtocol.tools
                     )
                 }
             } catch {
@@ -231,7 +250,7 @@ final class AgentLoop: @unchecked Sendable {
                 reply = try await runtime.generate(
                     systemPrompt: record.systemPrompt,
                     history: window.messages,
-                    tools: BrowserPrompt.tools,
+                    tools: agentProtocol.tools,
                     thinking: retriedWithoutThinking ? false : nil
                 )
                 // Decode rate is what the snapshot's weights cost per token; the
@@ -319,14 +338,18 @@ final class AgentLoop: @unchecked Sendable {
                 return
             }
 
-            let repeatedStop = await execute(
+            let outcome = await execute(
                 calls: toolCalls,
                 step: step,
                 duration: reply.generationTime
             )
             drainPersonMessages()
             if isStopped { return }
-            if repeatedStop {
+            if let terminal = outcome.terminal {
+                finish(status: terminal.status, reply: terminal.reply)
+                return
+            }
+            if outcome.repeatedStop {
                 finishForRepeatedState()
                 return
             }
@@ -371,7 +394,7 @@ final class AgentLoop: @unchecked Sendable {
                         thinking: batch.thinking.isEmpty ? nil : batch.thinking
                     )
                 )
-                if await execute(calls: [call], step: step, duration: 0) {
+                if await execute(calls: [call], step: step, duration: 0).repeatedStop {
                     finishForRepeatedState()
                     return
                 }
@@ -387,18 +410,32 @@ final class AgentLoop: @unchecked Sendable {
         return batches
     }
 
+    /// What one turn's tool calls produced: whether the run hit the
+    /// repeated-state budget, and whether a call ended the episode.
+    private struct ExecuteOutcome {
+        var repeatedStop: Bool
+        var terminal: TaskTerminal?
+    }
+
     /// Runs one turn's tool calls and records the results. The model loop and
     /// the teacher path share it, so a teacher example has the same messages,
     /// result lines and captures the model would produce.
-    private func execute(calls: [ToolCall], step: Int, duration: TimeInterval) async -> Bool {
+    private func execute(
+        calls: [ToolCall],
+        step: Int,
+        duration: TimeInterval
+    ) async -> ExecuteOutcome {
         var captures: [Capture] = []
+        var mobileCapturePaths: [String] = []
+        var lastMobileCapture: Capture?
         var resultLines: [String] = []
         var notes: [String] = []
         var receipts: [ActionReceipt] = []
         var batchIDs: [String] = []
         var actionFingerprints: [String] = []
+        var terminal: TaskTerminal?
         for call in calls {
-            if isStopped { return false }
+            if isStopped { break }
             recordEntry(
                 DebugEntry(
                     step: step,
@@ -408,24 +445,37 @@ final class AgentLoop: @unchecked Sendable {
                 )
             )
             let result = await apply(call: call, step: step)
+            if let ended = result.terminal { terminal = ended }
             resultLines.append(contentsOf: result.resultLines)
-            captures.append(contentsOf: result.additionalCaptures)
-            if let capture = result.capture { captures.append(capture) }
-            if let note = result.note { notes.append(note) }
             receipts.append(contentsOf: result.receipts)
+            if let note = result.note { notes.append(note) }
             if let batchID = result.batchID { batchIDs.append(batchID) }
             if let actionFingerprint = result.actionFingerprint {
                 actionFingerprints.append(actionFingerprint)
             }
-            conversation.append(
-                StoredMessage(
-                    role: "tool",
-                    content: result.resultText,
-                    toolCallID: call.id,
-                    toolName: call.function.name,
-                    step: step
-                )
+            let message = StoredMessage(
+                role: "tool",
+                content: result.resultText,
+                toolCallID: call.id,
+                toolName: call.function.name,
+                step: step
             )
+            conversation.append(message)
+            if agentProtocol == .mobile {
+                // The mobile prompt says the environment returns a tool message
+                // containing the resulting screenshot, so the image belongs to
+                // the result rather than to a following user message.
+                if let capture = result.capture,
+                   let path = attachCapture(capture, to: message.id, step: step)
+                {
+                    mobileCapturePaths.append(path)
+                    lastMobileCapture = capture
+                }
+                captures.append(contentsOf: result.additionalCaptures)
+            } else {
+                captures.append(contentsOf: result.additionalCaptures)
+                if let capture = result.capture { captures.append(capture) }
+            }
             recordEntry(
                 DebugEntry(
                     step: step,
@@ -442,26 +492,29 @@ final class AgentLoop: @unchecked Sendable {
                     }
                 }
             }
+            if terminal != nil { break }
         }
 
-        var capturePaths: [String] = []
+        var capturePaths = mobileCapturePaths
         if !captures.isEmpty {
             do {
-                capturePaths = try appendCaptures(
-                    captures,
-                    step: step,
-                    resultText: "A capture follows."
+                capturePaths.append(
+                    contentsOf: try appendCaptures(
+                        captures,
+                        step: step,
+                        resultText: "A capture follows."
+                    )
                 )
             } catch {
                 AgentLog.write(
                     "capture persistence failed step=\(step) path=\(conversation.directory.path): \(error.localizedDescription)"
                 )
                 finish(status: .stopped, reply: error.localizedDescription)
-                return false
+                return ExecuteOutcome(repeatedStop: false, terminal: nil)
             }
         }
         let actionFingerprint = actionFingerprints.joined(separator: "\n")
-        let stateFingerprint = captures.last.map { ImageSupport.hash($0.image) }
+        let stateFingerprint = (lastMobileCapture ?? captures.last).map { ImageSupport.hash($0.image) }
         let previous = conversation.current.steps.last
         let repeatsPrevious =
             !actionFingerprint.isEmpty
@@ -487,7 +540,17 @@ final class AgentLoop: @unchecked Sendable {
         )
         conversation.appendStep(stepRecord)
         onStepsChanged?(conversation.current.steps)
-        return repeatedStateCount >= settings.maxRepeatedStates
+        return ExecuteOutcome(
+            repeatedStop: repeatedStateCount >= settings.maxRepeatedStates,
+            terminal: terminal
+        )
+    }
+
+    /// Ends the task when a tool call is itself the end of the episode, as
+    /// `mobile_use action=terminate` is.
+    private struct TaskTerminal {
+        var status: TaskStatus
+        var reply: String
     }
 
     private struct ToolOutcome {
@@ -499,6 +562,13 @@ final class AgentLoop: @unchecked Sendable {
         var receipts: [ActionReceipt] = []
         var batchID: String?
         var actionFingerprint: String?
+        var terminal: TaskTerminal?
+    }
+
+    /// The protocol the current run was started under. It is recorded in the
+    /// conversation so a resumed run keeps the vocabulary it began with.
+    private var agentProtocol: AgentProtocol {
+        conversation.current.agentProtocol ?? .desktop
     }
 
     private func apply(call: ToolCall, step: Int) async -> ToolOutcome {
@@ -591,250 +661,17 @@ final class AgentLoop: @unchecked Sendable {
                     actionFingerprint: actionFingerprint(arguments)
                 )
             }
-            var receipts = actions.enumerated().map {
-                ActionPlayer.receipt(
-                    for: $0.element,
-                    index: $0.offset + 1,
-                    batchID: batchID
-                )
-            }
-            let batch = ActionBatchRecord(
-                id: batchID,
-                toolCallID: call.id,
-                step: step,
-                phase: .planned,
-                createdAt: Date(),
-                receipts: receipts,
-                settlement: nil,
-                recoveryReason: nil
-            )
-            conversation.beginBatch(batch)
-            do {
-                try conversation.checkPersistence()
-            } catch {
-                finish(status: .stopped, reply: error.localizedDescription)
-                return ToolOutcome(
-                    resultText: "act: rejected, the batch receipt could not be persisted. No action ran.",
-                    resultLines: ["batch receipt persistence failed"],
-                    capture: nil,
-                    note: note,
-                    batchID: batchID,
-                    actionFingerprint: actionFingerprint(arguments)
-                )
-            }
-            conversation.updateBatch(id: batchID) { $0.phase = .delivering }
-            do {
-                try conversation.checkPersistence()
-            } catch {
-                finish(status: .stopped, reply: error.localizedDescription)
-                return ToolOutcome(
-                    resultText: "act: rejected, the delivery state could not be persisted. No action ran.",
-                    resultLines: ["batch delivery state persistence failed"],
-                    capture: nil,
-                    note: note,
-                    batchID: batchID,
-                    actionFingerprint: actionFingerprint(arguments)
-                )
-            }
-
-            let batchGrid = captureService.grid
-            var capture: Capture?
-            var terminalFailure = false
-            // Whether a press has already been delivered in this batch, which is
-            // what lets a `type` reach the field the model meant: see
-            // `ActionPlayer.apply`.
-            var pressedInBatch = false
-            for (index, action) in actions.enumerated() {
-                if isStopped {
-                    cancelRemainingReceipts(
-                        &receipts,
-                        from: index,
-                        batchID: batchID,
-                        reason: "task stopped before the action ran"
-                    )
-                    terminalFailure = true
-                    break
-                }
-                if let violation = elapsedBudgetViolation() {
-                    var receipt = receipts[index]
-                    receipt.status = .timedOut
-                    receipt.detail = violation
-                    receipt.completedAt = Date()
-                    receipts[index] = receipt
-                    persistReceipt(receipt, batchID: batchID)
-                    cancelRemainingReceipts(
-                        &receipts,
-                        from: index + 1,
-                        batchID: batchID,
-                        reason: violation
-                    )
-                    terminalFailure = true
-                    break
-                }
-                guard browserScopeAllowsCurrentURL(),
-                      conversation.current.navigationScope?
-                        .authorizes(receipts[index].consequence) ?? false
-                else {
-                    var receipt = receipts[index]
-                    receipt.status = .rejected
-                    receipt.detail =
-                        "current page or action consequence is outside the task's explicit policy rule"
-                    receipt.completedAt = Date()
-                    receipts[index] = receipt
-                    persistReceipt(receipt, batchID: batchID)
-                    cancelRemainingReceipts(
-                        &receipts,
-                        from: index + 1,
-                        batchID: batchID,
-                        reason: "the action is outside the task policy"
-                    )
-                    terminalFailure = true
-                    break
-                }
-                if (conversation.current.actionCount ?? 0) >= settings.maxTaskActions {
-                    var receipt = receipts[index]
-                    receipt.status = .rejected
-                    receipt.detail = "task action budget exhausted"
-                    receipt.completedAt = Date()
-                    receipts[index] = receipt
-                    persistReceipt(receipt, batchID: batchID)
-                    cancelRemainingReceipts(
-                        &receipts,
-                        from: index + 1,
-                        batchID: batchID,
-                        reason: "task action budget exhausted"
-                    )
-                    terminalFailure = true
-                    break
-                }
-                conversation.update {
-                    $0.actionCount = ($0.actionCount ?? 0) + 1
-                }
-                var delivering = receipts[index]
-                delivering.status = .delivering
-                delivering.startedAt = Date()
-                receipts[index] = delivering
-                guard persistReceipt(delivering, batchID: batchID) else {
-                    terminalFailure = true
-                    finish(
-                        status: .stopped,
-                        reply: "The action delivery receipt could not be persisted; the action was not sent."
-                    )
-                    cancelRemainingReceipts(
-                        &receipts,
-                        from: index + 1,
-                        batchID: batchID,
-                        reason: "a delivery receipt could not be persisted"
-                    )
-                    break
-                }
-
-                var completed: ActionReceipt
-                switch action {
-                case .wait(.milliseconds(let milliseconds)):
-                    capture = await captureService.wait(
-                        milliseconds: milliseconds,
-                        step: step
-                    )
-                    completed = delivering
-                    completed.status = .settled
-                    completed.detail =
-                        capture?.settlement.caption ?? "wait completed"
-                    completed.completedAt = Date()
-                case .wait(.change(let maxMilliseconds)):
-                    let outcome = await captureService.waitUntilChange(
-                        maxMilliseconds: maxMilliseconds,
-                        step: step
-                    )
-                    capture = outcome.0
-                    completed = delivering
-                    completed.status = outcome.1 ? .observed : .timedOut
-                    completed.detail =
-                        outcome.1 ? "visible page change" : "no visible page change before max_ms"
-                    completed.completedAt = Date()
-                default:
-                    completed = ActionPlayer.apply(
-                        action,
-                        receipt: delivering,
-                        grid: batchGrid,
-                        pointer: captureService.pointer,
-                        engine: engine,
-                        pressedInBatch: pressedInBatch
-                    )
-                    if case .click = action, completed.status == .delivered {
-                        pressedInBatch = true
-                    }
-                }
-                receipts[index] = completed
-                if !persistReceipt(completed, batchID: batchID) {
-                    terminalFailure = true
-                    finish(
-                        status: .stopped,
-                        reply: "The action ran, but its completed receipt could not be persisted. It will not be replayed on recovery."
-                    )
-                    cancelRemainingReceipts(
-                        &receipts,
-                        from: index + 1,
-                        batchID: batchID,
-                        reason: "the completed action receipt could not be persisted"
-                    )
-                    break
-                }
-                let waitObservationTimedOut: Bool
-                if case .wait = action {
-                    waitObservationTimedOut = completed.status == .timedOut
-                } else {
-                    waitObservationTimedOut = false
-                }
-                if completed.isTerminalFailure && !waitObservationTimedOut {
-                    terminalFailure = true
-                    cancelRemainingReceipts(
-                        &receipts,
-                        from: index + 1,
-                        batchID: batchID,
-                        reason: "the preceding action terminated the batch"
-                    )
-                    break
-                }
-            }
-            if !terminalFailure {
-                conversation.updateBatch(id: batchID) {
-                    $0.phase = .allActionsDelivered
-                }
-            } else {
-                conversation.updateBatch(id: batchID) {
-                    $0.phase = .recoveryRequired
-                    $0.recoveryReason = "the batch stopped on a terminal action failure"
-                }
-            }
-            capture = await captureService.captureAfterActions(step: step)
-            conversation.updateBatch(id: batchID) {
-                if !terminalFailure {
-                    $0.phase = .settled
-                }
-                $0.settlement = capture?.settlement
-            }
-            let typedKeys = actions.contains { action in
-                switch action {
-                case .type, .key: return true
-                default: return false
-                }
-            }
-            var lines = ["action grid \(gridDescription(batchGrid))"]
-            lines.append(contentsOf: receipts.map(\.resultLine))
-            lines.append(captureService.pointer.describe(in: batchGrid))
-            lines.append(observationLine(typedKeys: typedKeys))
-            let result =
-                "\(lines.joined(separator: "\n"))\n\(capture?.caption ?? "capture unavailable")\nA capture follows."
-            return ToolOutcome(
-                resultText: result,
-                resultLines: lines,
-                capture: capture,
+            return await runBatch(
+                actions: actions,
                 note: note,
-                receipts: receipts,
                 batchID: batchID,
-                actionFingerprint: actionFingerprint(arguments)
+                step: step,
+                toolCallID: call.id,
+                fingerprint: actionFingerprint(arguments)
             )
+
+        case "mobile_use":
+            return await applyMobile(arguments: arguments, call: call, step: step)
 
         case "capture":
             guard browserScopeAllowsCurrentURL() else {
@@ -876,6 +713,404 @@ final class AgentLoop: @unchecked Sendable {
                 note: nil
             )
         }
+    }
+
+    /// Translates one `mobile_use` call into the UI events the engine delivers.
+    /// Coordinates are mapped from the model's 999 by 999 screen onto the
+    /// viewport; the screenshot is resized to a square before it reaches the
+    /// model, so the map is proportional on both axes.
+    private func applyMobile(
+        arguments: [String: Any],
+        call: ToolCall,
+        step: Int
+    ) async -> ToolOutcome {
+        observe()
+        let parsed = MobileActionParser.parse(arguments: arguments)
+        let batchID =
+            "\(conversation.current.id)-step-\(step)-\(call.id ?? UUID().uuidString)"
+        guard let action = parsed.action else {
+            let capture = await captureService.captureAfterActions(step: step)
+            let diagnosis = parsed.rejection ?? "the call held no action this reader accepts"
+            return ToolOutcome(
+                resultText: "mobile_use: rejected, \(diagnosis)\nA screenshot follows.",
+                resultLines: ["mobile_use rejected: \(diagnosis)"],
+                capture: capture,
+                note: nil,
+                batchID: batchID,
+                actionFingerprint: actionFingerprint(arguments)
+            )
+        }
+        switch action {
+        case .terminate(let success):
+            return ToolOutcome(
+                resultText: "terminate \(success ? "success" : "failure")",
+                resultLines: ["terminate \(success ? "success" : "failure")"],
+                capture: nil,
+                note: nil,
+                terminal: TaskTerminal(
+                    status: success ? .finished : .stopped,
+                    reply: success ? "Task completed." : "Task reported failure."
+                )
+            )
+        case .answer(let text):
+            // An answer is the agent's output, not the end of the episode: the
+            // prompt asks for terminate to close the task.
+            let capture = await captureService.captureAfterActions(step: step)
+            return ToolOutcome(
+                resultText: "answer recorded: \(text)",
+                resultLines: ["answer \(text.prefix(120))"],
+                capture: capture,
+                note: nil
+            )
+        case .wait(let seconds):
+            let milliseconds = Int((seconds * 1000).rounded())
+            let capture = await captureService.wait(milliseconds: milliseconds, step: step)
+            return ToolOutcome(
+                resultText: "waited \(String(format: "%.1f", seconds)) s",
+                resultLines: ["wait \(String(format: "%.1f", seconds)) s"],
+                capture: capture,
+                note: nil
+            )
+        case .type(let text):
+            return await runBatch(
+                actions: [.type(text)],
+                note: "",
+                batchID: batchID,
+                step: step,
+                toolCallID: call.id,
+                fingerprint: actionFingerprint(arguments)
+            )
+        case .click(let point):
+            return await runBatch(
+                actions: [.click(viewportTarget(point), button: "main")],
+                note: "",
+                batchID: batchID,
+                step: step,
+                toolCallID: call.id,
+                fingerprint: actionFingerprint(arguments)
+            )
+        case .longPress(let point, let seconds):
+            return await runBatch(
+                actions: [.longPress(viewportTarget(point), seconds: seconds)],
+                note: "",
+                batchID: batchID,
+                step: step,
+                toolCallID: call.id,
+                fingerprint: actionFingerprint(arguments)
+            )
+        case .swipe(let start, let end):
+            return await runBatch(
+                actions: [.drag(from: viewportTarget(start), to: viewportTarget(end))],
+                note: "",
+                batchID: batchID,
+                step: step,
+                toolCallID: call.id,
+                fingerprint: actionFingerprint(arguments)
+            )
+        case .systemButton(let button):
+            let mapped: AgentAction
+            switch button {
+            case "Back":
+                mapped = .browserBack
+            case "Home":
+                // No home screen exists in a web page; Home scrolls the document
+                // to its top, the nearest supported control.
+                mapped = .key("Home", modifiers: [])
+            case "Menu":
+                // Escape dismisses an open menu or dialog.
+                mapped = .key("Escape", modifiers: [])
+            default:
+                mapped = .key("Enter", modifiers: [])
+            }
+            return await runBatch(
+                actions: [mapped],
+                note: "",
+                batchID: batchID,
+                step: step,
+                toolCallID: call.id,
+                fingerprint: actionFingerprint(arguments)
+            )
+        }
+    }
+
+    private func viewportTarget(_ point: CGPoint) -> PointerTarget {
+        .point(
+            MobileActionParser.viewportPoint(
+                point,
+                in: captureService.grid.origin.size
+            )
+        )
+    }
+
+    /// Executes one batch of actions. The desktop `act` call and the mobile
+    /// `mobile_use` call both arrive here after their arguments are parsed, so
+    /// both paths share the budgets, receipts, settling and result recording.
+    private func runBatch(
+        actions: [AgentAction],
+        note: String,
+        batchID: String,
+        step: Int,
+        toolCallID: String?,
+        fingerprint: String
+    ) async -> ToolOutcome {
+        var receipts = actions.enumerated().map {
+            ActionPlayer.receipt(
+                for: $0.element,
+                index: $0.offset + 1,
+                batchID: batchID
+            )
+        }
+        let batch = ActionBatchRecord(
+            id: batchID,
+            toolCallID: toolCallID,
+            step: step,
+            phase: .planned,
+            createdAt: Date(),
+            receipts: receipts,
+            settlement: nil,
+            recoveryReason: nil
+        )
+        conversation.beginBatch(batch)
+        do {
+            try conversation.checkPersistence()
+        } catch {
+            finish(status: .stopped, reply: error.localizedDescription)
+            return ToolOutcome(
+                resultText: "act: rejected, the batch receipt could not be persisted. No action ran.",
+                resultLines: ["batch receipt persistence failed"],
+                capture: nil,
+                note: note,
+                batchID: batchID,
+                actionFingerprint: fingerprint
+            )
+        }
+        conversation.updateBatch(id: batchID) { $0.phase = .delivering }
+        do {
+            try conversation.checkPersistence()
+        } catch {
+            finish(status: .stopped, reply: error.localizedDescription)
+            return ToolOutcome(
+                resultText: "act: rejected, the delivery state could not be persisted. No action ran.",
+                resultLines: ["batch delivery state persistence failed"],
+                capture: nil,
+                note: note,
+                batchID: batchID,
+                actionFingerprint: fingerprint
+            )
+        }
+
+        let batchGrid = captureService.grid
+        var capture: Capture?
+        var terminalFailure = false
+        // Whether a press has already been delivered in this batch, which is
+        // what lets a `type` reach the field the model meant: see
+        // `ActionPlayer.apply`.
+        var pressedInBatch = false
+        for (index, action) in actions.enumerated() {
+            if isStopped {
+                cancelRemainingReceipts(
+                    &receipts,
+                    from: index,
+                    batchID: batchID,
+                    reason: "task stopped before the action ran"
+                )
+                terminalFailure = true
+                break
+            }
+            if let violation = elapsedBudgetViolation() {
+                var receipt = receipts[index]
+                receipt.status = .timedOut
+                receipt.detail = violation
+                receipt.completedAt = Date()
+                receipts[index] = receipt
+                persistReceipt(receipt, batchID: batchID)
+                cancelRemainingReceipts(
+                    &receipts,
+                    from: index + 1,
+                    batchID: batchID,
+                    reason: violation
+                )
+                terminalFailure = true
+                break
+            }
+            guard browserScopeAllowsCurrentURL(),
+                  conversation.current.navigationScope?
+                    .authorizes(receipts[index].consequence) ?? false
+            else {
+                var receipt = receipts[index]
+                receipt.status = .rejected
+                receipt.detail =
+                    "current page or action consequence is outside the task's explicit policy rule"
+                receipt.completedAt = Date()
+                receipts[index] = receipt
+                persistReceipt(receipt, batchID: batchID)
+                cancelRemainingReceipts(
+                    &receipts,
+                    from: index + 1,
+                    batchID: batchID,
+                    reason: "the action is outside the task policy"
+                )
+                terminalFailure = true
+                break
+            }
+            if (conversation.current.actionCount ?? 0) >= settings.maxTaskActions {
+                var receipt = receipts[index]
+                receipt.status = .rejected
+                receipt.detail = "task action budget exhausted"
+                receipt.completedAt = Date()
+                receipts[index] = receipt
+                persistReceipt(receipt, batchID: batchID)
+                cancelRemainingReceipts(
+                    &receipts,
+                    from: index + 1,
+                    batchID: batchID,
+                    reason: "task action budget exhausted"
+                )
+                terminalFailure = true
+                break
+            }
+            conversation.update {
+                $0.actionCount = ($0.actionCount ?? 0) + 1
+            }
+            var delivering = receipts[index]
+            delivering.status = .delivering
+            delivering.startedAt = Date()
+            receipts[index] = delivering
+            guard persistReceipt(delivering, batchID: batchID) else {
+                terminalFailure = true
+                finish(
+                    status: .stopped,
+                    reply: "The action delivery receipt could not be persisted; the action was not sent."
+                )
+                cancelRemainingReceipts(
+                    &receipts,
+                    from: index + 1,
+                    batchID: batchID,
+                    reason: "a delivery receipt could not be persisted"
+                )
+                break
+            }
+
+            var completed: ActionReceipt
+            switch action {
+            case .wait(.milliseconds(let milliseconds)):
+                capture = await captureService.wait(
+                    milliseconds: milliseconds,
+                    step: step
+                )
+                completed = delivering
+                completed.status = .settled
+                completed.detail =
+                    capture?.settlement.caption ?? "wait completed"
+                completed.completedAt = Date()
+            case .wait(.change(let maxMilliseconds)):
+                let outcome = await captureService.waitUntilChange(
+                    maxMilliseconds: maxMilliseconds,
+                    step: step
+                )
+                capture = outcome.0
+                completed = delivering
+                completed.status = outcome.1 ? .observed : .timedOut
+                completed.detail =
+                    outcome.1 ? "visible page change" : "no visible page change before max_ms"
+                completed.completedAt = Date()
+            default:
+                completed = await ActionPlayer.apply(
+                    action,
+                    receipt: delivering,
+                    grid: batchGrid,
+                    pointer: captureService.pointer,
+                    engine: engine,
+                    pressedInBatch: pressedInBatch
+                )
+                switch action {
+                case .click, .longPress:
+                    if completed.status == .delivered { pressedInBatch = true }
+                default:
+                    break
+                }
+            }
+            receipts[index] = completed
+            if !persistReceipt(completed, batchID: batchID) {
+                terminalFailure = true
+                finish(
+                    status: .stopped,
+                    reply: "The action ran, but its completed receipt could not be persisted. It will not be replayed on recovery."
+                )
+                cancelRemainingReceipts(
+                    &receipts,
+                    from: index + 1,
+                    batchID: batchID,
+                    reason: "the completed action receipt could not be persisted"
+                )
+                break
+            }
+            let waitObservationTimedOut: Bool
+            if case .wait = action {
+                waitObservationTimedOut = completed.status == .timedOut
+            } else {
+                waitObservationTimedOut = false
+            }
+            if completed.isTerminalFailure && !waitObservationTimedOut {
+                terminalFailure = true
+                cancelRemainingReceipts(
+                    &receipts,
+                    from: index + 1,
+                    batchID: batchID,
+                    reason: "the preceding action terminated the batch"
+                )
+                break
+            }
+        }
+        if !terminalFailure {
+            conversation.updateBatch(id: batchID) {
+                $0.phase = .allActionsDelivered
+            }
+        } else {
+            conversation.updateBatch(id: batchID) {
+                $0.phase = .recoveryRequired
+                $0.recoveryReason = "the batch stopped on a terminal action failure"
+            }
+        }
+        capture = await captureService.captureAfterActions(step: step)
+        conversation.updateBatch(id: batchID) {
+            if !terminalFailure {
+                $0.phase = .settled
+            }
+            $0.settlement = capture?.settlement
+        }
+        let typedKeys = actions.contains { action in
+            switch action {
+            case .type, .key: return true
+            default: return false
+            }
+        }
+        var lines: [String]
+        let result: String
+        if agentProtocol == .mobile {
+            // The mobile prompt has no grid, pointer or caption vocabulary:
+            // the screenshot in the tool message is the observation.
+            lines = receipts.map(\.resultLine)
+            lines.append(observationLine(typedKeys: typedKeys))
+            result = "\(lines.joined(separator: "\n"))\nA screenshot follows."
+        } else {
+            lines = ["action grid \(gridDescription(batchGrid))"]
+            lines.append(contentsOf: receipts.map(\.resultLine))
+            lines.append(captureService.pointer.describe(in: batchGrid))
+            lines.append(observationLine(typedKeys: typedKeys))
+            result =
+                "\(lines.joined(separator: "\n"))\n\(capture?.caption ?? "capture unavailable")\nA capture follows."
+        }
+        return ToolOutcome(
+            resultText: result,
+            resultLines: lines,
+            capture: capture,
+            note: note,
+            receipts: receipts,
+            batchID: batchID,
+            actionFingerprint: fingerprint
+        )
+
     }
 
     /// Installs the page-side observer that records what a press landed on and
@@ -1080,6 +1315,37 @@ final class AgentLoop: @unchecked Sendable {
         }
     }
 
+    /// Writes a capture and attaches it to the message that reports the
+    /// action's result. The mobile protocol's tool message owns its screenshot,
+    /// which is where the prompt says the environment puts it.
+    @discardableResult
+    private func attachCapture(_ capture: Capture, to messageID: String, step: Int) -> String? {
+        do {
+            let url = try conversation.writeCapture(capture, step: step, index: captureIndex)
+            captureIndex += 1
+            conversation.update { record in
+                guard let index = record.messages.firstIndex(where: { $0.id == messageID })
+                else { return }
+                record.messages[index].imagePaths = [url.path]
+            }
+            recordEntry(
+                DebugEntry(
+                    step: step,
+                    kind: .capture,
+                    summary: capture.caption,
+                    capturePath: url.path
+                )
+            )
+            onCapture?(capture)
+            return url.path
+        } catch {
+            AgentLog.write(
+                "capture persistence failed operation=attach-tool-image step=\(step) message=\(messageID): \(error.localizedDescription)"
+            )
+            return nil
+        }
+    }
+
     @discardableResult
     private func appendCapture(
         _ capture: Capture,
@@ -1185,13 +1451,23 @@ final class AgentLoop: @unchecked Sendable {
             return "act \(ActionParser.summary(arguments: arguments)) — \(note.prefix(80))"
         case "capture":
             return "capture \(arguments["region"] ?? "")"
+        case "mobile_use":
+            let action = arguments["action"] as? String ?? "?"
+            return "mobile_use \(action)"
         default:
             return call.function.name
         }
     }
 
     private func actionFingerprint(_ arguments: [String: Any]) -> String {
-        JSON.string(["actions": arguments["actions"] ?? []])
+        // A mobile call has no `actions` array: its action name and arguments
+        // are the whole fingerprint. Hashing only `actions` made every mobile
+        // call look identical, so a click miss followed by a swipe read as a
+        // repeated batch and stopped the run.
+        if let actions = arguments["actions"] {
+            return JSON.string(["actions": actions])
+        }
+        return JSON.string(arguments)
     }
 
     private func renderPrompt(_ window: [Chat.Message]) -> String {

@@ -4,6 +4,12 @@
 field, one checkbox and a submit button. Its app log records a `submitted`
 entry with the typed name and the checkbox state.
 
+`accept-terms/` is the mobile-protocol reference: one checkbox and one submit
+button, run with `mobile_use` in 999-point screen coordinates. Its `README.md`
+records the exact task sentence and the episode that completed it. The desktop
+examples below use the grid-and-pointer protocol and do not apply to a mobile
+run.
+
 ## Test pages
 
 A page may be well designed or deliberately awkward. The agent is measured on
@@ -29,7 +35,8 @@ step corrects is training data, not a page bug. The harness needs only:
   installed environment, not the source file.
 
 A page with no stable ids or no completion cannot be checked; fix those facts
-before using it. `hello/` is the simple reference.
+before using it. `hello/` is the desktop reference and `accept-terms/` is the
+mobile one.
 
 Install it into the data directory (`.data/` in the repository by default):
 

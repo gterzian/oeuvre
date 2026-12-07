@@ -81,6 +81,10 @@ final class CaptureService: @unchecked Sendable {
     private var lastCaptureMark = 0
     private var navigationMark = 0
     private var recent: [Capture] = []
+    /// Whether captures draw the grid and pointer. The desktop protocol reads
+    /// position from that overlay; the mobile protocol's prompt has no such
+    /// vocabulary and sees the bare screenshot.
+    private var overlayEnabled = true
 
     /// Where the pointer is. Every pointer action moves it and every capture
     /// draws it, so the model sees where its last batch landed.
@@ -113,6 +117,10 @@ final class CaptureService: @unchecked Sendable {
             baseGrid = grid
             activeGrid = grid
         }
+    }
+
+    func setOverlayEnabled(_ enabled: Bool) {
+        lock.withLock { overlayEnabled = enabled }
     }
 
     /// Puts the pointer back on the middle cell. A task starts there, as the
@@ -360,7 +368,8 @@ final class CaptureService: @unchecked Sendable {
         } else {
             descriptor = lock.withLock { baseGrid }
             let mark = pointer.position
-            image = drawGrid
+            let drawsOverlay = lock.withLock { overlayEnabled }
+            image = drawsOverlay
                 ? overlay(base, grid: descriptor, viewport: viewport, pointer: mark)
                 : base
         }
@@ -458,8 +467,7 @@ final class CaptureService: @unchecked Sendable {
                 origin: CGRect(x: 0, y: 0, width: width, height: height),
                 columns: grid.columns,
                 rows: grid.rows
-            )
-            // The crop is drawn at `scale`, so the pointer moves with it.
+            )            // The crop is drawn at `scale`, so the pointer moves with it.
             let mark = pointer.position
             let localPointer = clipped.contains(mark)
                 ? CGPoint(x: (mark.x - clipped.minX) * scale, y: (mark.y - clipped.minY) * scale)

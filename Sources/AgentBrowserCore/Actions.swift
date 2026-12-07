@@ -13,6 +13,9 @@ struct CellTarget: Sendable, Equatable {
 enum PointerTarget: Sendable, Equatable {
     case cell(CellTarget)
     case here
+    /// An absolute point in viewport coordinates, which is how the mobile
+    /// protocol's screen-space coordinates arrive after mapping.
+    case point(CGPoint)
     /// Whole cells from where the pointer is: x columns right, y rows down. The
     /// grid is a ruler to count with, not a set of names to read.
     case cells(x: Int, y: Int)
@@ -27,12 +30,16 @@ enum WaitSpec: Sendable, Equatable {
 
 enum AgentAction: Sendable, Equatable {
     case click(PointerTarget, button: String)
+    case longPress(PointerTarget, seconds: Double)
     case move(PointerTarget)
     case drag(from: PointerTarget, to: PointerTarget)
     case scroll(PointerTarget, dx: Double, dy: Double)
     case key(String, modifiers: [String])
     case type(String)
     case wait(WaitSpec)
+    /// The browser's own history step. formal-web has no back gesture, so this
+    /// is the mobile Back system button's nearest supported control.
+    case browserBack
 }
 
 enum ActionDeliveryStatus: String, Codable, Sendable {
@@ -374,7 +381,7 @@ enum ActionPlayer {
         pointer: Pointer,
         engine: EngineBridge,
         pressedInBatch: Bool
-    ) -> ActionReceipt {
+    ) async -> ActionReceipt {
         var result = receipt
         result.completedAt = nil
         switch action {
@@ -383,6 +390,17 @@ enum ActionPlayer {
                 return rejected(result, "the cell lies outside the active grid")
             }
             result = delivered(result, click(point: point, button: button, engine: engine))
+            if result.status == .delivered {
+                pointer.move(to: point, within: grid.origin)
+            }
+        case .longPress(let target, let seconds):
+            guard let point = resolve(target, grid: grid, pointer: pointer) else {
+                return rejected(result, "the point lies outside the active viewport")
+            }
+            result = delivered(
+                result,
+                await pressAndHold(point: point, seconds: seconds, engine: engine)
+            )
             if result.status == .delivered {
                 pointer.move(to: point, within: grid.origin)
             }
@@ -442,6 +460,12 @@ enum ActionPlayer {
             result = delivered(result, type(text: text, engine: engine))
         case .wait:
             return rejected(result, "waits must be applied by the asynchronous browser loop")
+        case .browserBack:
+            // history.back() is a page script, not an input event: the engine's
+            // UI event set has no browser-chrome control. Navigation still goes
+            // through the same scope check as any page-initiated navigation.
+            let applied = engine.evaluate("(() => { history.back(); return 'back'; })()") as? String
+            result = delivered(result, applied == "back")
         }
         return result
     }
@@ -467,6 +491,8 @@ enum ActionPlayer {
         switch action {
         case .click(let target, let button):
             return "click \(name(of: target))\(button == "main" ? "" : " with \(button) button")"
+        case .longPress(let target, let seconds):
+            return "long press \(name(of: target)) for \(String(format: "%.1f", seconds)) s"
         case .move(let target):
             return "move \(name(of: target))"
         case .drag(let from, let to):
@@ -482,6 +508,8 @@ enum ActionPlayer {
             return "wait \(milliseconds) ms"
         case .wait(.change(let maxMilliseconds)):
             return "wait until change, max \(maxMilliseconds) ms"
+        case .browserBack:
+            return "browser back"
         }
     }
 
@@ -491,7 +519,7 @@ enum ActionPlayer {
             return .reversible
         case .wait:
             return .readOnly
-        case .click, .drag, .key, .type:
+        case .click, .longPress, .drag, .key, .type, .browserBack:
             return .stateChanging
         }
     }
@@ -528,6 +556,8 @@ enum ActionPlayer {
             return clamped(point, within: bounds)
         case .here:
             return pointer.position
+        case .point(let point):
+            return clamped(point, within: bounds)
         case .cells(let x, let y):
             let current = pointer.position
             let moved = CGPoint(
@@ -555,6 +585,8 @@ enum ActionPlayer {
             return cell.cell
         case .here:
             return "at pointer"
+        case .point(let point):
+            return "at (\(Int(point.x.rounded())), \(Int(point.y.rounded())))"
         case .cells(let x, let y):
             let across = x == 0 ? nil : (x > 0 ? "\(x) right" : "\(-x) left")
             let down = y == 0 ? nil : (y > 0 ? "\(y) down" : "\(-y) up")
@@ -589,6 +621,22 @@ enum ActionPlayer {
             button: button,
             engine: engine
         ) && ok
+        return ok
+    }
+
+    /// A touchscreen long press: pointer down, hold, pointer up at the same
+    /// point. The wait is asynchronous so a task's other work is not blocked.
+    private static func pressAndHold(
+        point: CGPoint,
+        seconds: Double,
+        engine: EngineBridge
+    ) async -> Bool {
+        var ok = sendPointer(phase: "move", point: point, buttons: 0, engine: engine)
+        ok = sendPointer(phase: "down", point: point, buttons: 1, engine: engine) && ok
+        if ok {
+            try? await Task.sleep(for: .seconds(min(max(seconds, 0.1), 10)))
+        }
+        ok = sendPointer(phase: "up", point: point, buttons: 0, engine: engine) && ok
         return ok
     }
 

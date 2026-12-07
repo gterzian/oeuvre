@@ -5,6 +5,11 @@
   and installs the three helper executables from it into `.build/formal-web/`.
   It needs the network the first time and nothing else: there is no local
   formal-web checkout to keep clean or to patch.
+- `convert-model.sh` converts a local Hugging Face vision-language snapshot to
+  an MLX 4-bit snapshot the app loads. It keeps its mlx-vlm environment in
+  `.build/mlx-vlm-venv`, refuses to overwrite an existing destination, and
+  writes the result beside the source unless a second argument names another
+  path. The source snapshot is read only.
 - `build-app.sh` builds the Swift app and assembles `dist/Agent Browser.app`,
   including the helper executables and the MLX resource bundles.
 - `run-app.sh` runs the development bundle with the model and extension

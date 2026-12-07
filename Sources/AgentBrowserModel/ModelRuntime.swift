@@ -427,7 +427,7 @@ public actor ModelRuntime {
                 )
             ),
             additionalContext: ["enable_thinking": thinking],
-            tools: tools,
+            tools: tools.isEmpty ? nil : tools,
             toolDispatch: nil
         )
         taskSession = TaskSession(
@@ -467,7 +467,7 @@ public actor ModelRuntime {
                     height: imageDimension
                 )
             ),
-            tools: tools,
+            tools: tools.isEmpty ? nil : tools,
             additionalContext: ["enable_thinking": thinkingEnabled]
         )
         let inputBox = PromptInputBox(tokenInput)

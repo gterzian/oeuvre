@@ -39,6 +39,7 @@ let package = Package(
                 .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
             ],
             path: "Sources/AgentBrowserCore",
+            resources: [.copy("Resources/MobilePrompt.txt")],
             swiftSettings: [.swiftLanguageMode(.v6)],
             linkerSettings: [
                 .unsafeFlags(["-L", "Engine/target/release", "-lagent_browser_engine"]),

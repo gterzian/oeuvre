@@ -115,13 +115,15 @@ final class AgentService {
             }
             self.engine = bridge
             self.captureService = capture
+            let startupProtocol = LaunchOptions.shared.agentProtocol ?? settings.agentProtocol
             let modelRuntime = ModelRuntime(
                 configuration: .init(
                     modelDirectory: model,
                     maxTokens: LaunchOptions.shared.maxTokens ?? settings.maxTokens
                         ?? ModelRuntime.Configuration.defaultMaxTokens,
                     temperature: 0.2,
-                    thinking: settings.thinkingEnabled
+                    thinking: settings.thinkingEnabled,
+                    imageDimension: startupProtocol.captureDimension
                 )
             )
             self.runtime = modelRuntime
@@ -200,16 +202,27 @@ final class AgentService {
         )
         captureService.updateViewport(viewport, grid: grid)
         captureService.resetPointer()
-        let prompt = BrowserPrompt.system(
-            PromptContext(
-                viewportWidth: Int(viewport.width),
-                viewportHeight: Int(viewport.height),
-                columns: grid.columns,
-                rows: grid.rows,
-                recentCaptures: settings.recentCaptures,
-                gridVisible: ProcessInfo.processInfo.environment["AGENT_BROWSER_GRID"] != "0"
+        let protocolKind =
+            LaunchOptions.shared.agentProtocol ?? settings.agentProtocol
+        captureService.setOverlayEnabled(protocolKind.drawsCaptureOverlay)
+        let prompt: String
+        do {
+            prompt = try protocolKind.systemPrompt(
+                PromptContext(
+                    viewportWidth: Int(viewport.width),
+                    viewportHeight: Int(viewport.height),
+                    columns: grid.columns,
+                    rows: grid.rows,
+                    recentCaptures: settings.recentCaptures,
+                    gridVisible: ProcessInfo.processInfo.environment["AGENT_BROWSER_GRID"] != "0"
+                )
             )
-        )
+        } catch {
+            AgentLog.write(
+                "system prompt load failed operation=start-task protocol=\(protocolKind.rawValue): \(error.localizedDescription)"
+            )
+            return ["error": error.localizedDescription]
+        }
         let chosenAdapter: String?
         if teacher {
             chosenAdapter = nil
@@ -228,6 +241,7 @@ final class AgentService {
             adapterID: chosenAdapter,
             teacher: teacher,
             systemPrompt: prompt,
+            agentProtocol: protocolKind,
             grid: grid,
             viewport: viewport
         )
@@ -235,7 +249,9 @@ final class AgentService {
         record.lastURL = url ?? engine.url
         record.taskStartedAt = Date()
         record.navigationScope = navigationScope
-        record.messages.append(StoredMessage(role: "user", content: task, step: 0))
+        record.messages.append(
+            StoredMessage(role: "user", content: task, step: 0, pinned: true)
+        )
         let conversation = ConversationStore(directory: run, record: record)
         do {
             try conversation.initialize()
@@ -377,6 +393,8 @@ final class AgentService {
                 }
             }
             captureService.updateViewport(repaired.viewport, grid: repaired.grid)
+            let resumedProtocol = repaired.agentProtocol ?? .desktop
+            captureService.setOverlayEnabled(resumedProtocol.drawsCaptureOverlay)
             engine.setNavigationScope(repaired.navigationScope)
             if let lastStep = repaired.steps.last,
                let pointerX = lastStep.pointerX,
@@ -470,6 +488,7 @@ final class AgentService {
                 $0.selectedAdapter(configured: settings.adapterID) ?? "base"
             } ?? settings.adapterID ?? "base",
             "teacher": record?.teacher ?? false,
+            "agentProtocol": (record?.agentProtocol ?? .desktop).rawValue,
             "sessionFingerprint": record?.sessionFingerprint ?? "",
             "turnLimit": settings.maxTaskTurns,
             "actionCount": record?.actionCount ?? 0,
@@ -733,6 +752,7 @@ struct LaunchOptions {
     var startupURL: String?
     var dataDirectory: String?
     var modelDirectory: String?
+    var agentProtocol: AgentProtocol?
     var maxTokens: Int?
     var cdpFullAccess =
         ProcessInfo.processInfo.environment["AGENT_BROWSER_CDP_FULL_ACCESS"] == "1"
@@ -742,6 +762,11 @@ struct LaunchOptions {
 
     static let shared: LaunchOptions = {
         var options = LaunchOptions()
+        if let raw = ProcessInfo.processInfo.environment["AGENT_BROWSER_PROTOCOL"],
+           let protocolKind = AgentProtocol(rawValue: raw)
+        {
+            options.agentProtocol = protocolKind
+        }
         var arguments = CommandLine.arguments.dropFirst()
         while let argument = arguments.popFirst() {
             switch argument {
@@ -776,6 +801,14 @@ struct LaunchOptions {
                 if options.modelDirectory?.isEmpty != false {
                     options.parseError = "--model requires a value."
                 }
+            case "--protocol":
+                guard let value = arguments.popFirst(),
+                      let protocolKind = AgentProtocol(rawValue: value)
+                else {
+                    options.parseError = "--protocol requires desktop or mobile."
+                    continue
+                }
+                options.agentProtocol = protocolKind
             case "--max-tokens":
                 guard let value = arguments.popFirst() else {
                     options.parseError = "--max-tokens requires a value."
