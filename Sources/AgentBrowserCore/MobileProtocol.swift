@@ -30,6 +30,70 @@ enum MobilePrompt {
             )
         }
     }
+
+    /// The base prompt plus the design-review instruction. Review mode is a
+    /// separate run from a training run: a page the reviewer rejects is
+    /// revised before the task is treated as a clear training example.
+    static func reviewPrompt() throws -> String {
+        let base = try systemPrompt()
+        // The tool declaration is part of the base prompt, so the review
+        // variant must add `critique` to the enum and the action list the
+        // model actually reads. Appending prose alone is not enough.
+        let withCritique = base
+            .replacingOccurrences(
+                of: "\"enum\": [\"click\", \"long_press\", \"swipe\", \"type\", \"answer\", \"system_button\", \"wait\", \"terminate\"]",
+                with: "\"enum\": [\"click\", \"long_press\", \"swipe\", \"type\", \"answer\", \"critique\", \"system_button\", \"wait\", \"terminate\"]"
+            )
+            .replacingOccurrences(
+                of: "* `answer`: Output the answer.",
+                with: "* `answer`: Output the answer.\n* `critique`: End a page review with concrete design feedback when the page makes the next step unclear."
+            )
+        return withCritique + "\n\n" + reviewGuidance
+    }
+
+    static let reviewGuidance = """
+    # Page review
+
+    This run is also a design review. Before acting, ask whether the page makes
+    the next step obvious to someone who has not seen it.
+
+    Critique the page instead of guessing when:
+
+    - the control the task asks for is not visibly labelled, or two controls
+      look equally likely;
+    - a required control is hidden, disabled without a visible reason, or below
+      the fold with no sign that the page continues;
+    - the confirmation is missing, ambiguous, or off screen;
+    - a label does not describe the control it names;
+    - the page shows a confirmation while a required control still looks
+      unchecked, unselected or empty, or any visible state contradicts the
+      confirmation.
+
+    Do not critique because the task is difficult, because the page is long, or
+    because you made a mistake. If the page is clear, complete the task
+    normally.
+
+    To critique, call `mobile_use` with `action` set to `critique` and `text`
+    set to a short, concrete review containing:
+
+    1. the exact thing on the screen that costs the person thought;
+    2. why it is ambiguous or misleading;
+    3. the smallest change that would make the next step obvious.
+
+    A critique ends the run. The harness records it as design feedback, not as
+    a failed task, and the person who wrote the page will use it to revise the
+    page.
+
+    <IMPORTANT>
+    This run is a review first and a task second. Before your first click,
+    check the page against the list above. If the task's target is not named
+    by a visible label, or two controls look alike, or a required control is
+    hidden or disabled without a visible reason, you MUST call `mobile_use`
+    with `action` set to `critique` as your first action. Do not guess and do
+    not complete the task on a page that fails this check. Completing a task
+    on an unclear page is a failed review; a critique is a successful one.
+    </IMPORTANT>
+    """
 }
 
 enum MobilePromptError: Error, LocalizedError {
@@ -54,6 +118,7 @@ enum MobileAction: Sendable, Equatable {
     case swipe(CGPoint, CGPoint)
     case type(String)
     case answer(String)
+    case critique(String)
     case systemButton(String)
     case wait(seconds: Double)
     case terminate(success: Bool)
@@ -69,7 +134,7 @@ enum MobileActionParser {
         guard let rawName = arguments["action"] as? String else {
             return Result(
                 action: nil,
-                rejection: "the call carried no action name; mobile_use needs one of click, long_press, swipe, type, answer, system_button, wait or terminate"
+                rejection: "the call carried no action name; mobile_use needs one of click, long_press, swipe, type, answer, critique, system_button, wait or terminate"
             )
         }
         let name = rawName.trimmingCharacters(in: .whitespaces).lowercased()
@@ -115,6 +180,16 @@ enum MobileActionParser {
                 )
             }
             return Result(action: .answer(text), rejection: nil)
+        case "critique":
+            guard let text = arguments["text"] as? String,
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else {
+                return Result(
+                    action: nil,
+                    rejection: "critique needs the review text in `text`"
+                )
+            }
+            return Result(action: .critique(text), rejection: nil)
         case "system_button":
             guard let button = arguments["button"] as? String else {
                 return Result(
@@ -158,7 +233,7 @@ enum MobileActionParser {
         default:
             return Result(
                 action: nil,
-                rejection: "action \(rawName) is not one of click, long_press, swipe, type, answer, system_button, wait or terminate"
+                rejection: "action \(rawName) is not one of click, long_press, swipe, type, answer, critique, system_button, wait or terminate"
             )
         }
     }

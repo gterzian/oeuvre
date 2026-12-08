@@ -148,6 +148,7 @@ The eight actions map onto the UI events the engine delivers:
 | `swipe` | pointer drag from `coordinate` to `coordinate2`; when the drag did not move the document, the same gesture turns into a wheel event so a page taller than the viewport can be reached |
 | `type` | keyboard events, after the focus check below |
 | `answer` | recorded in the tool result; the task continues |
+| `critique` | ends a review run with design feedback; it is not a failed task |
 | `system_button` Back | `history.back()`, because the engine has no back input |
 | `system_button` Home / Menu / Enter | the Home, Escape and Enter keys |
 | `wait` | a wait of `time` seconds |
@@ -182,6 +183,40 @@ scripts/convert-model.sh "$HOME/Projects/Models/<snapshot>" \
 AGENT_BROWSER_MODEL=$HOME/Projects/Models/<snapshot>-4bit \
   scripts/run-app-test.sh --cdp-full-access
 ```
+
+## Page review
+
+A page can be run in review mode: the mobile prompt gains a short section that
+asks the model to judge the page before acting. If the next step is not obvious
+— an unlabelled control, two equally likely choices, a required control hidden
+or disabled without a visible reason, an ambiguous confirmation — the model
+calls `mobile_use` with `action: "critique"` and a concrete review instead of
+guessing. The run ends `reviewed`, not `stopped` or `failed`, and its reply is
+written to `review.json` beside the environment. That is a completed review,
+not a task failure, and the coding agent uses the text to revise the page.
+
+`scripts/curriculum/review.mjs <environment>` runs this review for a generated
+page, or for a hand-written page with `--task`. It writes the run, the review
+and a ledger entry. A verdict of `clear` means the model completed the task and
+the page's own goal check passed; `revise` carries the critique; `failed` means
+the model ended without either. Training data is admitted only after a
+generated page's review is `clear`, so a page that confuses the agent is
+revised before its runs can teach anything.
+
+The first 9B review on a deliberately ambiguous page did not use the escape
+hatch: it typed into a field labelled "Value", pressed one of two identical
+"Continue" buttons and reported success; the review recorded `failed`, not
+`revise`. The action parses and the review prompt declares it, so the behaviour
+is trainable, but no run has yet produced a critique.
+
+The loop is:
+
+1. the coding agent writes a page and a task;
+2. `review.mjs` asks the model to review and complete it;
+3. `revise` is feedback, not a loss — edit the page and run the review again;
+4. once `clear`, the oracle and model runs on that page can supply examples;
+5. `propose.mjs` mutates pages near the model's 50% band, and the same review
+   gate applies to each proposal.
 
 ## Turn cost
 
@@ -626,6 +661,11 @@ every turn.
   below-fold layout. A policy trained here has not met a crowded list, a menu,
   a canvas or a page whose confirmation is the only evidence; the held-out
   families are a guard, not a curriculum.
+- The review action is not yet part of the policy's behaviour. On a page with a
+  vague "Value" field, two identical "Continue" buttons and no visible required
+  control, the 9B base guessed, submitted and reported success; it never called
+  `critique`. The harness and prompt support the action, so the next curriculum
+  work is to demonstrate critiques and train on them.
 - A recovery run must be paired with a correct run. Filtering the miss out of
   the targets leaves the correction's window starting after the miss, so the
   initial state has no example unless another run supplies it.

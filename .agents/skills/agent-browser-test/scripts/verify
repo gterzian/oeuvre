@@ -302,6 +302,48 @@ function reviewSteps(record, conversation) {
   };
 }
 
+// A review run ends with a design critique, not a task result. It is a
+// completed review and never a training success; the pipeline records the
+// critique separately and revises the page before the task is run again.
+if (record.status === "reviewed") {
+  const report = {
+    schemaVersion: 1,
+    verifierVersion: 1,
+    name,
+    runID: record.runID ?? conversation?.id ?? null,
+    attemptID: identity?.attemptID ?? runMeta.attemptID ?? null,
+    identityHash: identity?.identityHash ?? null,
+    cohortID: identity?.cohortID ?? null,
+    verdict: "review",
+    reviewed: true,
+    score: 1,
+    threshold: test.threshold ?? 0.8,
+    requiredFailed: false,
+    stepCount: record.stepCount ?? 0,
+    turnCount: record.turnCount ?? 0,
+    timedOut: Boolean(record.timedOut),
+    pointerMissShare: 0,
+    verifiedAt: new Date().toISOString(),
+    checks: [],
+    record,
+  };
+  await writeJSON(join(runMeta.runDir, "verify.json"), report);
+  await writeJSON(join(runMeta.runDir, "step-reviews.json"), {
+    schemaVersion: 1,
+    reviewVersion: 1,
+    reviewedAt: new Date().toISOString(),
+    runID: record.runID ?? conversation?.id ?? null,
+    identityHash: identity?.identityHash ?? null,
+    task: record.task ?? "",
+    adapter: record.adapter ?? "base",
+    steps: [],
+    summary: { reviewed: 0, landed: 0, retry: 0 },
+  });
+  process.stdout.write(`verify ${name}: REVIEW\n${record.finalReply ?? ""}\nrun: ${runMeta.runDir}\n`);
+  await setCurrentRun({ ...runMeta, verifiedAt: new Date().toISOString(), verdict: "review" });
+  process.exit(0);
+}
+
 const checks = test.checks ?? [];
 let weighted = 0;
 let totalWeight = 0;

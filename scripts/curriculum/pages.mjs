@@ -231,7 +231,7 @@ function controlHTML(control, spec) {
   const id = escapeHTML(control.id);
   const label = escapeHTML(control.label);
   if (control.kind === "checkbox" || control.kind === "radio") {
-    return `<label class="choice" for="${id}"><input id="${id}" type="${control.kind}" name="choice"> <span>${label}</span></label>`;
+    return `<label class="choice" for="${id}"><input id="${id}" type="${control.kind}" name="choice"> <span>${label}</span><span class="choice-state" id="${id}-state">not selected</span></label>`;
   }
   if (control.role === "input") {
     return `<label class="field" for="${id}"><span class="legend">${label}</span><input id="${id}" type="${control.kind}" autocomplete="off"></label>`;
@@ -291,7 +291,11 @@ export function renderPage(spec) {
     background: ${theme.surface}; border: 2px solid ${theme.line}; border-radius: 8px; }
   .choice { display: flex; align-items: center; gap: 12px; padding: 14px;
     border: 1px solid ${theme.line}; border-radius: 9px; margin: 0 0 12px; }
-  .choice input { width: 24px; height: 24px; }
+  .choice input { width: 24px; height: 24px; color: ${theme.accent}; }
+  .choice-state { margin-left: auto; color: ${theme.muted}; font-size: ${Math.round(15 * fontScale)}px; }
+  input[type="checkbox"]:checked, input[type="radio"]:checked {
+    outline: 2px solid ${theme.accent}; outline-offset: 2px; background: ${theme.accent};
+  }
   button { display: block; width: 100%; min-height: 54px; padding: 14px 18px; margin: 0 0 12px;
     font-size: ${Math.round(20 * fontScale)}px; border: 0; border-radius: 9px;
     background: ${theme.accent}; color: ${theme.accentInk}; cursor: pointer; }
@@ -327,6 +331,13 @@ ${dialogHTML(spec)}
   const accepted = { value: false };
 
   const syncGate = () => {
+    for (const control of spec.controls) {
+      if (control.kind !== "checkbox" && control.kind !== "radio") continue;
+      const state = byId(control.id + "-state");
+      if (state) {
+        state.textContent = byId(control.id)?.checked ? "selected" : "not selected";
+      }
+    }
     const submit = spec.controls.find((control) => control.role === "submit");
     if (!submit) return;
     const button = byId(submit.id);

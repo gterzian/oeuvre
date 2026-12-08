@@ -59,6 +59,21 @@ the receipts and the capture that follows a call. The page-side observer names
 the element a press hit and the element that holds focus, because the engine
 does not expose `document.activeElement` or implement `focus()`.
 
+## Page review
+
+A task can run in review mode. The prompt asks the model to judge the page
+before acting: if the next step is not obvious — unlabelled controls, equally
+likely choices, a required control hidden or disabled without explanation, an
+ambiguous confirmation — it calls `mobile_use action=critique` with the
+problem, why it is ambiguous, and the smallest fix. The run ends `reviewed`,
+which is a completed review, not a failed task.
+
+`review.json` beside the environment records `clear`, `revise` or `failed`.
+The coding agent treats `revise` as a request to change the page and runs the
+review again; `clear` makes the page eligible for demonstrations and training.
+A generated page is training data only after a `clear` review, so confusing
+pages are revised rather than learned as if they were the task.
+
 ## Curriculum
 
 The training set is generated rather than hand-built.

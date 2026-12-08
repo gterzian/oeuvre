@@ -20,6 +20,12 @@ set without hand-building every app.
   or coordinates. The app's `getBoundingClientRect` implementation provides
   the rect; the 1280 by 720 app viewport maps proportionally into the 999
   point screen.
+- `review.mjs` runs a page in review mode. The model may complete it, or it may
+  call `mobile_use action=critique` when the page makes the next step unclear.
+  That ends the run `reviewed`, writes `review.json` beside the environment,
+  and prints `REVISE` with the feedback. A page is training-eligible only after
+  a review records `clear`; a `revise` is a request to the coding agent that
+  wrote the page, not a failed task.
 - `propose.mjs` counts only model runs (teacher and oracle runs are excluded),
   samples pages whose solve rate is near the middle of the band, and writes a
   mutation: `distractor` adds a control that does not advance the goal,
@@ -33,6 +39,11 @@ set without hand-building every app.
 export AGENT_BROWSER_DATA_DIR=$PWD/.data/curriculum
 node scripts/curriculum/generate.mjs --seed 101 --count 4 --split train
 node scripts/curriculum/generate.mjs --seed 303 --count 2 --split heldout
+for name in $(ls .data/curriculum/environments); do
+  node scripts/curriculum/review.mjs "$name"
+done
+# Revise every page whose review printed REVISE, then review it again.
+# Once every train page is CLEAR, record the demonstrations:
 for name in $(ls .data/curriculum/environments); do
   node scripts/curriculum/oracle.mjs "$name"
 done
@@ -49,7 +60,27 @@ held-out environment is the exception: its identity is `split: test` with
 guard set is evidence and never a demonstration.
 
 The proposer reads `<data dir>/curriculum/proposals.json` for its history; it
-never rewrites a page that already exists.
+never rewrites a page that already exists. Each proposed page starts with no
+review, so it must pass `review.mjs` before its runs can train.
+
+A page that fails review is not a training failure. The critique names what
+costs the person thought, why it is ambiguous and the smallest fix; the coding
+agent edits the page or the generator spec and runs the review again. The
+review is the gate for the curriculum, and the agent's feedback is an input to
+the code that writes the next page.
+
+The first 9B review on a deliberately ambiguous page completed the task and
+reported success instead of critiquing it. The `critique` action and its prompt
+declaration work; the behaviour does not, which makes the critique a training
+target rather than a finished policy.
+
+## Page styling
+
+formal-web paints a checked checkbox or radio with the input's computed
+`color`; a dark theme that leaves the input inheriting white draws a white tick
+on a white box. The generator sets the control's color to the theme accent and
+also writes a visible `selected`/`not selected` line, so the checked state is
+readable even if the native mark is missed.
 
 ## Scrolling
 

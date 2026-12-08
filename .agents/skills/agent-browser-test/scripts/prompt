@@ -17,7 +17,7 @@ import {
 const parsed = parseArgs(process.argv.slice(2));
 const task = parsed.positional.join(" ").trim();
 if (!task) {
-  console.error('Usage: scripts/prompt "<task>" --timeout <seconds> [--adapter <id>]');
+  console.error('Usage: scripts/prompt "<task>" --timeout <seconds> [--adapter <id>] [--review]');
   process.exit(2);
 }
 const timeoutSeconds = Number(parsed.options.get("timeout") ?? 120);
@@ -25,6 +25,9 @@ const seed = parsed.options.get("seed");
 // Pins the adapter for this run, so the same task can be run once per adapter
 // and the two runs compared. "base" runs without one.
 const adapter = parsed.options.get("adapter");
+// A review run may end with a design critique instead of a completed task.
+const review = parsed.options.get("review") === true
+  || parsed.options.get("review") === "1";
 const runMeta = await currentRun();
 if (!runMeta?.name) {
   console.error("No launch. Run scripts/launch <name> first.");
@@ -60,6 +63,7 @@ const started = await client.send("Agent.startTask", {
   seed: seed ?? null,
   url: runMeta.url,
   adapter: typeof adapter === "string" ? adapter : null,
+  review,
 });
 if (started?.error) {
   client.close();
@@ -113,6 +117,7 @@ const record = {
   trajectoryDirectory: runDir,
   logPath: join(runDir, "app-log.jsonl"),
   adapter: state.adapter ?? "base",
+  review: Boolean(state.review ?? review),
 };
 let conversationRunID = null;
 try {

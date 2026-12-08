@@ -12,6 +12,25 @@ final class MobileContractTests: XCTestCase {
         XCTAssertTrue(prompt.contains("screenshots.\\n* This is an interface"))
     }
 
+    func testReviewPromptAddsTheCritiqueContract() throws {
+        let prompt = try MobilePrompt.reviewPrompt()
+        XCTAssertTrue(prompt.contains("# Page review"))
+        XCTAssertTrue(prompt.contains("action` set to `critique"))
+        XCTAssertTrue(prompt.contains("design feedback, not as"))
+    }
+
+    func testCritiqueNeedsReviewText() throws {
+        XCTAssertNil(MobileActionParser.parse(arguments: ["action": "critique"]).action)
+        let parsed = MobileActionParser.parse(arguments: [
+            "action": "critique",
+            "text": "The form has two identical Submit buttons.",
+        ])
+        XCTAssertEqual(
+            try XCTUnwrap(parsed.action),
+            .critique("The form has two identical Submit buttons.")
+        )
+    }
+
     func testClickParsesRawCoordinateText() throws {
         // Without a tool schema the Qwen XML parser leaves the parameter as the
         // text the model wrote, so the reader must accept that shape.

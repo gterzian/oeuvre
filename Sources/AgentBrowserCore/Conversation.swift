@@ -5,6 +5,9 @@ enum TaskStatus: String, Codable, Sendable {
     case running
     case finished
     case stopped
+    /// The reviewer ended the run with a design critique. It is a completed
+    /// review, not a failed task, and it never supplies training examples.
+    case reviewed
 }
 
 struct StoredToolCall: Codable, Sendable, Equatable {
@@ -106,6 +109,9 @@ struct ConversationRecord: Codable, Sendable {
     /// model. Its steps are real observations and actions, so they can train
     /// the model without inventing a result the page never produced.
     var teacher: Bool = false
+    /// Whether this run also reviews the page's clarity. A critique is a
+    /// design review, not a task failure.
+    var review: Bool = false
     var systemPrompt: String
     var status: TaskStatus = .running
     var messages: [StoredMessage] = []
@@ -173,6 +179,7 @@ extension ConversationRecord {
         adapterExplicit =
             try container.decodeIfPresent(Bool.self, forKey: .adapterExplicit) ?? false
         teacher = try container.decodeIfPresent(Bool.self, forKey: .teacher) ?? false
+        review = try container.decodeIfPresent(Bool.self, forKey: .review) ?? false
         systemPrompt = try container.decode(String.self, forKey: .systemPrompt)
         status = try container.decodeIfPresent(TaskStatus.self, forKey: .status) ?? .running
         messages = try container.decodeIfPresent([StoredMessage].self, forKey: .messages) ?? []
@@ -200,7 +207,7 @@ extension ConversationRecord {
 
     private enum CodingKeys: String, CodingKey {
         case version, id, task, siteLabel, seed, adapterID, adapterExplicit
-        case teacher, systemPrompt
+        case teacher, review, systemPrompt
         case status, messages, steps, finalReply, lastURL, createdAt, updatedAt
         case stepCount, turnCount, actionCount, taskStartedAt, actionBatches, sessionFingerprint
         case navigationScope, grid, viewport

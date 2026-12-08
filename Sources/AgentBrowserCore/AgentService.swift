@@ -158,6 +158,7 @@ final class AgentService {
         siteLabel: String? = nil,
         seed: String? = nil,
         teacher: Bool = false,
+        review: Bool = false,
         adapter: String? = nil
     ) -> [String: Any] {
         guard let engine, let captureService, let runtime else {
@@ -204,7 +205,9 @@ final class AgentService {
         captureService.setOverlayEnabled(false)
         let prompt: String
         do {
-            prompt = try MobilePrompt.systemPrompt()
+            prompt = review
+                ? try MobilePrompt.reviewPrompt()
+                : try MobilePrompt.systemPrompt()
         } catch {
             AgentLog.write(
                 "system prompt load failed operation=start-task: \(error.localizedDescription)"
@@ -228,6 +231,7 @@ final class AgentService {
             seed: seed,
             adapterID: chosenAdapter,
             teacher: teacher,
+            review: review,
             systemPrompt: prompt,
             grid: grid,
             viewport: viewport
@@ -294,7 +298,7 @@ final class AgentService {
         loop.onStatusChanged = { [weak self] status, reply in
             Task { @MainActor in
                 self?.onStatus?(status, reply)
-                if status == .finished || status == .stopped {
+                if status == .finished || status == .stopped || status == .reviewed {
                     self?.activity.isRunning = false
                     self?.engine?.setNavigationScope(nil)
                     if self?.hasAuthorizedCDPClient == true {
@@ -474,6 +478,7 @@ final class AgentService {
                 $0.selectedAdapter(configured: settings.adapterID) ?? "base"
             } ?? settings.adapterID ?? "base",
             "teacher": record?.teacher ?? false,
+            "review": record?.review ?? false,
             "sessionFingerprint": record?.sessionFingerprint ?? "",
             "turnLimit": settings.maxTaskTurns,
             "actionCount": record?.actionCount ?? 0,
@@ -534,6 +539,7 @@ final class AgentService {
                 siteLabel: object["siteLabel"] as? String,
                 seed: object["seed"] as? String,
                 teacher: object["teacher"] as? Bool ?? false,
+                review: object["review"] as? Bool ?? false,
                 adapter: object["adapter"] as? String
             )
             return JSON.string(result)

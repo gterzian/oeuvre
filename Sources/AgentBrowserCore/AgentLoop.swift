@@ -624,6 +624,23 @@ final class AgentLoop: @unchecked Sendable {
                 capture: capture,
                 note: nil
             )
+        case .critique(let text):
+            guard conversation.current.review else {
+                let capture = await captureService.captureAfterActions(step: step)
+                return ToolOutcome(
+                    resultText: "critique rejected: this run is not a page review.",
+                    resultLines: ["critique rejected"],
+                    capture: capture,
+                    note: nil
+                )
+            }
+            return ToolOutcome(
+                resultText: "critique recorded: \(text)",
+                resultLines: ["critique \(text.prefix(120))"],
+                capture: nil,
+                note: nil,
+                terminal: TaskTerminal(status: .reviewed, reply: text)
+            )
         case .wait(let seconds):
             let milliseconds = Int((seconds * 1000).rounded())
             let capture = await captureService.wait(milliseconds: milliseconds, step: step)
@@ -1242,7 +1259,9 @@ final class AgentLoop: @unchecked Sendable {
 
     private func finish(status: TaskStatus, reply: String, notify: Bool = true) {
         lock.lock()
-        guard self.status != .finished && self.status != .stopped else {
+        guard self.status != .finished && self.status != .stopped
+            && self.status != .reviewed
+        else {
             lock.unlock()
             return
         }
