@@ -124,11 +124,17 @@ A task runs under one action vocabulary, selected by `agentProtocol` in
 `settings.json`, `--protocol desktop|mobile`, or `AGENT_BROWSER_PROTOCOL`. The
 default is `desktop`, the grid-and-pointer contract described below.
 
-`mobile` runs an OpenMobile-2 snapshot under the `mobile_use` contract it was
-trained on. The system prompt is that snapshot's prompt verbatim, kept in
+`mobile` runs the `mobile_use` contract: a bare screenshot, absolute points in
+a 999-square screen, and the tool call declared in the prompt rather than in a
+tool spec. The vocabulary is carried by the system prompt, which is the
+OpenMobile-2 snapshot's prompt verbatim, kept in
 `Sources/AgentBrowserCore/Resources/MobilePrompt.txt` and read from the app
 bundle; it declares the tool itself, so the runtime passes no separate tool
-spec and the template renders the declaration once. The screenshot is the bare composed page without the
+spec and the template renders the declaration once. Any model that follows the
+prompt can drive it: `Qwen3.5-9B-4bit` completes `examples/accept-terms` under
+this protocol with no adapter and no grid, while the snapshot the prompt came
+from narrates its own training environment on the same page — the runs are in
+that example's README. The screenshot is the bare composed page without the
 grid or pointer, resized to 999 points on its longest edge; the model's
 coordinates are read in a 999 by 999 screen and map proportionally to the
 viewport, so a 16:9 page and a square one use the same normalized space. The
@@ -160,10 +166,12 @@ The converted snapshot comes from `scripts/convert-model.sh`, which runs
 mlx-vlm's converter over a local Hugging Face snapshot:
 
 ```bash
-scripts/convert-model.sh \
-  "$HOME/Projects/Models/OpenMobile-2-9B" \
-  "$HOME/Projects/Models/OpenMobile-2-9B-4bit"
-AGENT_BROWSER_MODEL=$HOME/Projects/Models/OpenMobile-2-9B-4bit \
+# Any local vision-language snapshot; the third argument is the bit width,
+# or `none` for unquantized weights.
+scripts/convert-model.sh "$HOME/Projects/Models/<snapshot>" \
+  "$HOME/Projects/Models/<snapshot>-4bit" 4
+
+AGENT_BROWSER_MODEL=$HOME/Projects/Models/<snapshot>-4bit \
 AGENT_BROWSER_PROTOCOL=mobile \
   scripts/run-app-test.sh --cdp-full-access
 ```

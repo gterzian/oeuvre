@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Convert a Hugging Face vision-language snapshot to an MLX 4-bit snapshot the
-# app loads. mlx-vlm reads the source weights, quantizes them and writes a new
-# directory; the source snapshot is never modified.
+# Convert a Hugging Face vision-language snapshot to an MLX snapshot the app
+# loads. mlx-vlm reads the source weights, optionally quantizes them and writes
+# a new directory; the source snapshot is never modified.
+#
+# The third argument is the bit width: 4 by default, 8 for a wider snapshot,
+# or `none` to write the weights unquantized.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SOURCE="${1:-$HOME/Projects/Models/OpenMobile-2-9B}"
-DESTINATION="${2:-$HOME/Projects/Models/OpenMobile-2-9B-4bit}"
+SOURCE="${1:?usage: convert-model.sh <hf-source> <destination> [bits]}"
+DESTINATION="${2:?usage: convert-model.sh <hf-source> <destination> [bits]}"
+BITS="${3:-4}"
 VENV=".build/mlx-vlm-venv"
 PYTHON="${PYTHON:-python3.12}"
 
@@ -23,16 +27,25 @@ if [[ -e "$DESTINATION" ]]; then
   exit 1
 fi
 
+# mlx-vlm is installed once, when the environment is created. A later run
+# reuses it so a conversion needs no network.
 if [[ ! -x "$VENV/bin/python" ]]; then
   "$PYTHON" -m venv "$VENV"
+  "$VENV/bin/pip" install --quiet --upgrade mlx-vlm
 fi
-"$VENV/bin/pip" install --quiet --upgrade mlx-vlm
 
-"$VENV/bin/python" -m mlx_vlm.convert \
-  --hf-path "$SOURCE" \
-  --mlx-path "$DESTINATION" \
-  --quantize \
-  --q-bits 4 \
-  --q-group-size 64
+if [[ "$BITS" == "none" || "$BITS" == "0" ]]; then
+  "$VENV/bin/python" -m mlx_vlm.convert \
+    --hf-path "$SOURCE" \
+    --mlx-path "$DESTINATION"
+else
+  "$VENV/bin/python" -m mlx_vlm.convert \
+    --hf-path "$SOURCE" \
+    --mlx-path "$DESTINATION" \
+    --quantize \
+    --q-bits "$BITS" \
+    --q-group-size 64
+fi
 
 echo "converted $SOURCE -> $DESTINATION"
+

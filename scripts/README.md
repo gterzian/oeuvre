@@ -6,10 +6,14 @@
   It needs the network the first time and nothing else: there is no local
   formal-web checkout to keep clean or to patch.
 - `convert-model.sh` converts a local Hugging Face vision-language snapshot to
-  an MLX 4-bit snapshot the app loads. It keeps its mlx-vlm environment in
+  an MLX snapshot the app loads; it takes the source and the destination as its
+  first two arguments. It keeps its mlx-vlm environment in
   `.build/mlx-vlm-venv`, refuses to overwrite an existing destination, and
-  writes the result beside the source unless a second argument names another
-  path. The source snapshot is read only.
+  never writes into the source. The third argument is the bit width: `4` by
+  default, `8`, or `none` for unquantized bf16 weights. A bf16 9B snapshot is
+  18 GB of weights, which does not fit the 16 GB machine this repository is
+  developed on; conversion still works, but the app cannot load it there. The
+  source snapshot is read only.
 - `build-app.sh` builds the Swift app and assembles `dist/Agent Browser.app`,
   including the helper executables and the MLX resource bundles.
 - `run-app.sh` runs the development bundle with the model and extension

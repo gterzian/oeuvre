@@ -11,6 +11,7 @@
   .accept { display: flex; align-items: center; gap: 14px; font-size: 22px; padding: 16px; border: 1px solid #c9ced6; border-radius: 10px; margin-bottom: 18px; }
   #terms { width: 26px; height: 26px; }
   button { width: 100%; font-size: 22px; padding: 16px; border: 0; border-radius: 10px; background: #1f5fbf; color: #fff; cursor: pointer; }
+  button:disabled { background: #97a3b5; cursor: default; }
   #result { font-size: 20px; margin-top: 18px; min-height: 26px; }
   #result.ok { color: #146c2e; font-weight: 600; }
   #result.bad { color: #a11919; }
@@ -21,7 +22,7 @@
   <h1>Terms of service</h1>
   <p>By accepting, you agree to use this page only for the demo task. The checkbox and the button below are the only controls.</p>
   <label class="accept" for="terms"><input id="terms" type="checkbox"> I accept the terms</label>
-  <button id="submit" type="button">Accept and continue</button>
+  <button id="submit" type="button" disabled>Accept and continue</button>
   <div id="result">Nothing accepted yet.</div>
 </main>
 <script src="trace.js"></script>
@@ -30,11 +31,19 @@
   const submit = document.getElementById("submit");
   const result = document.getElementById("result");
 
+  // The button is inert until the terms are accepted, so the state of the
+  // checkbox is the only way forward. The gate is synced from the checkbox
+  // click, which is the activation event formal-web delivers for a press, and
+  // from `change` for a browser that fires it.
+  const syncGate = () => {
+    submit.disabled = !terms.checked;
+  };
   terms.addEventListener("click", () => {
-    // formal-web delivers the checkbox click but not a `change` event, so the
-    // page reads `checked` directly and never gates the button on `disabled`.
-    trace("terms_checked", { checked: terms.checked });
+    syncGate();
+    trace("terms_checked", { checked: terms.checked, submitDisabled: submit.disabled });
   });
+  terms.addEventListener("change", syncGate);
+  syncGate();
 
   submit.addEventListener("click", () => {
     if (!terms.checked) {

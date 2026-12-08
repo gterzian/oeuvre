@@ -44,9 +44,9 @@ Task: `Accept the terms on the page and submit.`
 | 3 | (none recorded) | | the prompt client was stopped before the model called `terminate` |
 
 The two clicks are the whole task: the first maps to the checkbox, the second
-to the button, and the page's own confirmation is the evidence. The recording
-was made against the page before the `disabled` dependency below was removed;
-the button painted itself disabled while still accepting the click.
+to the button, and the page's own confirmation is the evidence. The button is
+`disabled`, and painted grey, until the checkbox is checked, so the only
+visible way forward is the checkbox.
 
 A separate question episode on the order-form page,
 `20261208-001235-order-form-6FCBE6`, asked for the page heading. The model
@@ -59,19 +59,51 @@ the task sounds like a store app. Keep mobile tasks literal.
 
 ## Page constraints found here
 
-- formal-web delivers a checkbox click but not a `change` event. The page reads
-  `terms.checked` in the submit handler and traces the state from the `click`
-  listener; it never gates the button on `disabled`.
+- A press on the checkbox arrives as a `click`, and the engine's activation
+  step has already set `checked` when the listener runs, so the gate is synced
+  from `click` and mirrored on `change`. The button stays `disabled` until the
+  checkbox is checked.
 - The capture is the bare page: no grid or pointer, resized to 999 points on
   its longest edge. The 999 by 999 model space maps proportionally to the
   1280 by 720 viewport.
 - The tool message carries the screenshot, and the task message is pinned, so
   the first screenshot survives the capture window's trimming.
 
+## The snapshot's prior, not the page
+
+Four runs on 2026-12-08, same page, same prompt, same 999-point contract, and
+only the weights changed:
+
+| weights | run | first two `mobile_use` clicks | outcome |
+| --- | --- | --- | --- |
+| `Qwen3.5-9B-4bit` (stock) | `20261208-182011-accept-terms-124D51` | `[290, 222]`, `[646, 304]` | `input#terms` then `button#submit`, `answer "Terms accepted. Confirmation ACCEPT-7."`, `terminate success`; `verify` 100% |
+| `OpenMobile-2-9B-4bit` | `20261208-171443-accept-terms-780DF8` | `[160, 631]`, `[641, 649]` | `press html`, `confidence=low`, checkbox never checked |
+| `OpenMobile-2-9B-8bit` | `20261208-183849-accept-terms-731583` | `[641, 577]`, `[1089, 577]` | `press html`, `confidence=low`, checkbox never checked |
+
+The 8-bit first click is the same point as the 4-bit one in
+`20261208-170731-accept-terms-54DA40` (`[641, 577]`), so the quantisation is not
+the variable: the stock model at 4 bits passes on this page, and two different
+quantisations of the fine-tune fail the same way, while the fine-tune also
+narrates a phone Chrome it is not in ("I opened the Chrome app", "showing the
+'New tab' screen", "click the tab switcher at the top left"). Its training
+environment is reproduced from the task's wording rather than read off the
+screenshot. The 00:14 episode above shows the same weights can do the page, so
+the prior is not absolute — but it dominates.
+
+A bf16 snapshot (18 GB of weights) does not fit the 16 GB machine this was
+measured on, so the unquantised control is unmeasured.
+
+The OpenMobile-2 snapshots were deleted after these runs, the 18 GB source
+included: this repository does not use that policy, and the runs above record
+what it did. Reproducing one needs the source downloaded again from Hugging
+Face, then `scripts/convert-model.sh` with the bit width as its third argument.
+
 ## Remaining work
 
-- A clean run after the page fix, ended by the model's own `terminate`, has not
-  been recorded. The last client was stopped mid-task.
+- A clean OpenMobile-2 episode on the gated page, ended by the model's own
+  `terminate`, has not been recorded. The clean episode that exists
+  (`20261208-182011-accept-terms-124D51`, `verify` 100%) is the stock
+  `Qwen3.5-9B-4bit` under the same mobile protocol.
 - `verify`'s `language` check is desktop-only: it looks for `act`, `cell` and
   `note`. Mobile runs need either that check skipped or a mobile equivalent
   that names the control the result line reported.
