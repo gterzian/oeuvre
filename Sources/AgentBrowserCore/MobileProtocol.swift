@@ -2,59 +2,14 @@ import CoreGraphics
 import Foundation
 import MLXLMCommon
 
-/// The action vocabulary a task runs under. The desktop protocol is the
-/// harness's own grid-and-pointer contract; the mobile protocol is the
-/// `mobile_use` contract OpenMobile-2 was trained on, expressed in a 999 by 999
-/// screen space.
-enum AgentProtocol: String, Codable, Sendable {
-    case desktop
-    case mobile
-
-    var tools: [ToolSpec] {
-        switch self {
-        case .desktop:
-            return BrowserPrompt.tools
-        case .mobile:
-            // The snapshot's system prompt carries the tool declaration
-            // verbatim. Passing a spec as well would render it twice.
-            return []
-        }
-    }
-
-    func systemPrompt(_ context: PromptContext) throws -> String {
-        switch self {
-        case .desktop:
-            return BrowserPrompt.system(context)
-        case .mobile:
-            return try MobilePrompt.systemPrompt()
-        }
-    }
-
-    /// Whether captures draw the action grid and the pointer. The mobile
-    /// snapshot was trained on bare screenshots, and its vocabulary has no
-    /// pointer or cell.
-    var drawsCaptureOverlay: Bool {
-        switch self {
-        case .desktop: return true
-        case .mobile: return false
-        }
-    }
-
-    /// The longest edge a capture is resized to before the model sees it. The
-    /// mobile snapshot was trained on 999-pixel screens, so it keeps that
-    /// detail; the desktop grid fits comfortably at the smaller size.
-    var captureDimension: Int {
-        switch self {
-        case .desktop: return 768
-        case .mobile: return 999
-        }
-    }
-}
-
 /// The `mobile_use` contract. Coordinates are fractions of a square screen, so
 /// the model's space does not depend on the viewport's aspect ratio.
 enum MobilePrompt {
     static let screenExtent: CGFloat = 999
+
+    /// The longest edge a capture is resized to before the model sees it. The
+    /// snapshot was trained on 999-pixel screens, so it keeps that detail.
+    static let captureDimension = 999
 
     /// The snapshot's system prompt, kept as the text file the model was
     /// trained with. It declares `mobile_use` itself, so the runtime passes no

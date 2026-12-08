@@ -41,18 +41,21 @@ copies `trace.js` next to the page, and `prompt` reads
    Each check names the log entries it looks for and carries a weight.
    Checks that express the task's goal are required. Further checks cover
    values, side effects to avoid and the number of steps. A `language` check
-   reads the run's conversation instead: every `act`'s thought and note must
-   name the cell it moves to and the control the previous result line
-   reported, and the final report must name the page's confirmation. Make it
-   required when the run is training data: it is what makes a success evidence
-   of grounded language rather than of a lucky batch.
-6. Check the page against the grid with `scripts/cells`. It reports, for every
-   grid cell centre, the element a click there reaches, and `--expect
-   <cell>=<fragment>` fails when the element does not match. A control a cell
-   centre reaches is a control the agent can aim at; a cell that reaches
-   `body` or the wrong element is a layout bug in the app, not a model
-   failure. Pass `--columns`, `--rows`, `--width` and `--height` when the grid
-   differs from the default 20 by 12 over 1280 by 720 points.
+   reads the run's conversation instead. A desktop `act` thought must name the
+   cell it moves to and the control the previous result line reported. A
+   `mobile_use` thought is checked against the visible labels the environment
+   declares in `test.json` under `labels`; without labels there is nothing for
+   that branch to read. Make the check required when the run is training data:
+   it is what makes a success evidence of grounded language rather than of a
+   lucky batch.
+6. Check the page's geometry with `scripts/cells`. It samples a 20 by 12 test
+   grid over the viewport, reports the element each sample reaches through
+   `getBoundingClientRect`, and `--expect <cell>=<fragment>` fails when the
+   element does not match. This is a layout check, not the model's vocabulary:
+   the `mobile_use` protocol names absolute points, not cells. A sample that
+   reaches `body` or the wrong element is a layout bug in the app. Pass
+   `--columns`, `--rows`, `--width` and `--height` when the viewport differs
+   from 1280 by 720 points.
 
 ## Run and rate
 7. `scripts/launch <name>`

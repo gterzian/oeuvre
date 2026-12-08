@@ -5,16 +5,7 @@ import XCTest
 
 final class MobileContractTests: XCTestCase {
     func testTheMobilePromptLoadsFromItsOwnFile() throws {
-        let prompt = try AgentProtocol.mobile.systemPrompt(
-            PromptContext(
-                viewportWidth: 1280,
-                viewportHeight: 720,
-                columns: 20,
-                rows: 12,
-                recentCaptures: 1,
-                gridVisible: false
-            )
-        )
+        let prompt = try MobilePrompt.systemPrompt()
         XCTAssertTrue(prompt.hasPrefix("# Tools"))
         XCTAssertTrue(prompt.contains("\"name\": \"mobile_use\""))
         XCTAssertTrue(prompt.contains("The screen's resolution is 999x999."))

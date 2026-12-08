@@ -458,7 +458,8 @@ final class Trainer: @unchecked Sendable {
                     batchSize: 1,
                     randomSeed: session.randomSeed,
                     datasetHash: session.dataset.hash,
-                    tools: BrowserPrompt.tools
+                    tools: [],
+                    thinking: runtime.thinkingEnabled
                 ),
                 shouldStop: { [activity] in activity.isRunning || Task.isCancelled },
                 progress: { [weak self] update in
@@ -1158,9 +1159,9 @@ final class Trainer: @unchecked Sendable {
             "character_budget": 32_000,
             "model_snapshot": runtime.modelSnapshotFingerprint,
             "image_dimension": runtime.imageDimension,
-            "thinking": true,
+            "thinking": runtime.thinkingEnabled,
             "tool_schema":
-                try ModelRuntime.toolSpecificationFingerprint(BrowserPrompt.tools),
+                try ModelRuntime.toolSpecificationFingerprint([]),
             "columns": record.grid.columns,
             "rows": record.grid.rows,
             "viewport_width": record.viewport.width,

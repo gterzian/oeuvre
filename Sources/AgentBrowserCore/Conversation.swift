@@ -107,9 +107,6 @@ struct ConversationRecord: Codable, Sendable {
     /// the model without inventing a result the page never produced.
     var teacher: Bool = false
     var systemPrompt: String
-    /// The vocabulary the run was started under. Recorded so a resumed run
-    /// keeps the protocol it began with.
-    var agentProtocol: AgentProtocol? = nil
     var status: TaskStatus = .running
     var messages: [StoredMessage] = []
     var steps: [StepRecord] = []
@@ -177,7 +174,6 @@ extension ConversationRecord {
             try container.decodeIfPresent(Bool.self, forKey: .adapterExplicit) ?? false
         teacher = try container.decodeIfPresent(Bool.self, forKey: .teacher) ?? false
         systemPrompt = try container.decode(String.self, forKey: .systemPrompt)
-        agentProtocol = try container.decodeIfPresent(AgentProtocol.self, forKey: .agentProtocol)
         status = try container.decodeIfPresent(TaskStatus.self, forKey: .status) ?? .running
         messages = try container.decodeIfPresent([StoredMessage].self, forKey: .messages) ?? []
         steps = try container.decodeIfPresent([StepRecord].self, forKey: .steps) ?? []
@@ -204,7 +200,7 @@ extension ConversationRecord {
 
     private enum CodingKeys: String, CodingKey {
         case version, id, task, siteLabel, seed, adapterID, adapterExplicit
-        case teacher, systemPrompt, agentProtocol
+        case teacher, systemPrompt
         case status, messages, steps, finalReply, lastURL, createdAt, updatedAt
         case stepCount, turnCount, actionCount, taskStartedAt, actionBatches, sessionFingerprint
         case navigationScope, grid, viewport

@@ -4,23 +4,6 @@ import XCTest
 @testable import AgentBrowserCore
 
 final class BrowserContractTests: XCTestCase {
-    func testObjectActionBatchRejectsPartialParsing() {
-        let actions: [Any] = [
-            ["type": "move", "cell": "B3"],
-            ["type": "unknown", "cell": "C4"],
-        ]
-        let arguments: [String: Any] = ["actions": actions]
-        let parsed = ActionParser.parse(arguments: arguments)
-
-        XCTAssertEqual(parsed.count, 1)
-        XCTAssertNotNil(
-            ActionParser.partialRejection(
-                arguments: arguments,
-                parsedCount: parsed.count
-            )
-        )
-    }
-
     func testRefinedGridRetainsViewportCoordinates() throws {
         let viewport = GridDescriptor.make(
             viewport: CGSize(width: 1_280, height: 720),

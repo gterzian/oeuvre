@@ -15,7 +15,8 @@ end-to-end checks are the skills in `.agents/skills/`.
   it has to refuse.
 - `TrainingEvaluationTests.mjs` covers the script side with the Node test
   runner: canonical hashing, pair and cohort binding, the held-out suite's task
-  families, and the suite runner's refusal of the trainer's primary root.
+  families, the suite runner's refusal of the trainer's primary root, and the
+  curriculum generator, oracle planner and train/held-out split.
 
 ```bash
 swift test --disable-automatic-resolution

@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 scripts/setup.sh
 rm -f .build/out/Products/Release/agent-browser
-swift build -c release
+swift build -c release ${SWIFT_BUILD_FLAGS:-}
 
 PRODUCTS=".build/out/Products/Release"
 APP="dist/Agent Browser.app"

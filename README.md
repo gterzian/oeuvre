@@ -17,7 +17,7 @@ disagree. The model snapshot layout defaults to `../Models/`.
 
 ```bash
 scripts/setup.sh
-scripts/build-app.sh
+scripts/build-app.sh            # SWIFT_BUILD_FLAGS=--disable-sandbox inside a sandbox
 open "dist/Agent Browser.app"
 ```
 
@@ -118,27 +118,21 @@ added, so the window does not repeat the whole window once per turn — the earl
 messages are already in the transcript where they arrived. Startup failures and
 the reply that ends a task appear as `session` lines.
 
-## Protocols
+## Protocol
 
-A task runs under one action vocabulary, selected by `agentProtocol` in
-`settings.json`, `--protocol desktop|mobile`, or `AGENT_BROWSER_PROTOCOL`. The
-default is `desktop`, the grid-and-pointer contract described below.
-
-`mobile` runs the `mobile_use` contract: a bare screenshot, absolute points in
-a 999-square screen, and the tool call declared in the prompt rather than in a
-tool spec. The vocabulary is carried by the system prompt, which is the
-OpenMobile-2 snapshot's prompt verbatim, kept in
+A task runs under one action vocabulary: `mobile_use`, declared by the system
+prompt itself. The prompt is the OpenMobile-2 snapshot's text verbatim, kept in
 `Sources/AgentBrowserCore/Resources/MobilePrompt.txt` and read from the app
-bundle; it declares the tool itself, so the runtime passes no separate tool
-spec and the template renders the declaration once. Any model that follows the
-prompt can drive it: `Qwen3.5-9B-4bit` completes `examples/accept-terms` under
-this protocol with no adapter and no grid, while the snapshot the prompt came
-from narrates its own training environment on the same page — the runs are in
-that example's README. The screenshot is the bare composed page without the
-grid or pointer, resized to 999 points on its longest edge; the model's
-coordinates are read in a 999 by 999 screen and map proportionally to the
-viewport, so a 16:9 page and a square one use the same normalized space. The
-initial screenshot rides on the first user message, and every result's
+bundle; because it declares the tool, the runtime passes no separate tool spec
+and the template renders the declaration once. There is no protocol setting,
+no `--protocol` flag and no grid: the model receives the bare composed page,
+resized to 999 points on its longest edge, and names absolute points in a 999
+by 999 screen. `MobileActionParser` maps those points proportionally onto the
+1280 by 720 viewport, so a 16:9 page and a square one use the same normalized
+space. `Qwen3.5-9B-4bit` completes `examples/accept-terms` under this contract
+with no adapter.
+
+The initial screenshot rides on the first user message, and every result's
 screenshot rides on its tool message, because that is where the prompt says the
 environment puts it; `StoredMessage.chatMessage` renders tool images inside the
 tool response. The conversation window keeps an older tool message's text while
@@ -151,8 +145,8 @@ The eight actions map onto the UI events the engine delivers:
 | --- | --- |
 | `click` | pointer move, down and up at the mapped point |
 | `long_press` | pointer down, hold for `time`, pointer up |
-| `swipe` | pointer drag from `coordinate` to `coordinate2` |
-| `type` | keyboard events, after the same focus check the desktop `type` uses |
+| `swipe` | pointer drag from `coordinate` to `coordinate2`; when the drag did not move the document, the same gesture turns into a wheel event so a page taller than the viewport can be reached |
+| `type` | keyboard events, after the focus check below |
 | `answer` | recorded in the tool result; the task continues |
 | `system_button` Back | `history.back()`, because the engine has no back input |
 | `system_button` Home / Menu / Enter | the Home, Escape and Enter keys |
@@ -161,6 +155,20 @@ The eight actions map onto the UI events the engine delivers:
 
 `answer` does not end a task: the prompt asks for `terminate` to close it. The
 report is the terminate call's status, since that call carries no text.
+
+Keystrokes go to whatever has focus, so a `type` that follows no press is
+refused before it runs: when a call has delivered no `click`, the harness asks
+the page whether the focused element takes text (`textarea`, a text-like
+`input`, or `contentEditable`) and rejects the action otherwise, with
+`focus <state> <name> takes no typing; press the field before you type`. The
+rejection is terminal for the action, so the model reads it instead of burning
+a turn on keystrokes that reached the page. `press` is the element the last
+press landed on and `focus` the element that has focus after the call; both
+come from a listener the harness installs in the page, because this engine does
+not expose `document.activeElement` or implement `focus()` (the `:focus` style
+itself exists). The agent is told to finish from what the page shows — the
+newest screenshot and the result line — rather than from its own actions having
+been delivered.
 
 The converted snapshot comes from `scripts/convert-model.sh`, which runs
 mlx-vlm's converter over a local Hugging Face snapshot:
@@ -172,64 +180,7 @@ scripts/convert-model.sh "$HOME/Projects/Models/<snapshot>" \
   "$HOME/Projects/Models/<snapshot>-4bit" 4
 
 AGENT_BROWSER_MODEL=$HOME/Projects/Models/<snapshot>-4bit \
-AGENT_BROWSER_PROTOCOL=mobile \
   scripts/run-app-test.sh --cdp-full-access
-```
-
-## The pointer
-
-The agent has one pointer, and it is the body it moves around the page. It has
-a position in viewport points, it starts at the centre of the middle cell and
-returns there at the start of every task so two runs of one task differ in the
-model and nothing else, it survives between batches, and every capture shows it
-as the cell that holds it:
-tinted and outlined, with a dot at the exact point inside it. Actions address
-the page two ways. The primary one names the cell — `{"type":"move","cell":"C3"}`
-then `{"type":"click"}`, or `{"type":"click","cell":"C4"}` — which the base
-model can already do. The secondary one steps whole cells from the pointer
-(`{"type":"move","cells":{"x":2,"y":-1}}`) or nudges by points
-(`{"type":"move","dx":8,"dy":-6}`); that is the counting skill training is for,
-and the base model reads it as a position rather than a step, which is why it
-replayed the same delta into the corner on run `20261129-143310-hello-E92F31`.
-
-The overlay keeps the cell names in the corners and along the edges, because
-naming a cell needs them, and the active cell is drawn over them. The result
-reports the pointer in points (`pointer at (672, 390)`) and the focused
-element.
-
-Every `act` result ends with the pointer's point and with the page's own
-account of the batch:
-
-```
-1 move C3: delivered
-2 click at pointer: delivered
-pointer at (160, 150)
-press input#name, focus input#name value "Ada"
-```
-
-Keystrokes go to whatever has focus, so a `type` that follows no press is
-refused before it runs: when a batch has delivered no `click`, the harness asks
-the page whether the focused element takes text (`textarea`, a text-like
-`input`, or `contentEditable`) and rejects the action otherwise, with
-`focus <state> <name> takes no typing; press the field in this batch before you
-type`. The rejection is terminal for the action, so the model reads it instead of
-burning the turn on keystrokes that reached the page. The check does not fire
-after a press in the same batch, where focus moves asynchronously, and it fails
-open when the page cannot be read.
-`press` is the element the last press landed on and `focus` the element that has
-focus after the batch; both come from a listener the harness installs in the
-page, because this engine does not expose `document.activeElement` or
-implement `focus()` (the `:focus` style itself exists). A batch that pressed on nothing reads `press none`, and typing that
-went nowhere keeps the value empty. The agent is told to finish from what the
-page shows — the newest capture and this line — rather than from its own actions
-having been delivered.
-
-A batch that parses to no action still returns a capture, and its result names
-what arrived and the shape that was expected, because a small model that gets
-the arity wrong repeats the same call for every turn otherwise:
-
-```
-no valid actions: the call put type, cells at the top level instead of inside an actions array
 ```
 
 ## Turn cost
@@ -293,8 +244,8 @@ own copy, so a window that dropped one would leave that image in the prompt
 anyway. `ModelRuntime` records the image count of every message it hands the
 session and starts a new one when the window changes those counts, which at
 `recentCaptures: 1` is every turn. An older capture's message is dropped whole
-rather than rewritten to say its image is gone; its caption, grid and result
-line are already in the tool result above it.
+rather than rewritten to say its image is gone; its caption and result line are
+already in the tool result above it.
 
 `thinkingEnabled` (default false) primes the reasoning block. With it on, the 4B
 generated 6,515 tokens in a single turn of the held-out form task and the small
@@ -325,7 +276,7 @@ A run directory carries the evidence its rating is made from:
 | file | holds |
 | --- | --- |
 | `trajectories/<run>/conversation.json` | the window, the turns, the captures |
-| `trajectories/<run>/captures/step-<n>-<m>.png` | the page after each batch, with the grid and pointer |
+| `trajectories/<run>/captures/step-<n>-<m>.png` | the bare page after each batch |
 | `trajectories/<run>/app-log.jsonl` | what the page itself recorded |
 | `trajectories/<run>/verify.json` | the checks evaluated from that log, and their score |
 | `trajectories/<run>/step-reviews.json` | the per-step critic's `landed` and `train` marks |
@@ -390,70 +341,38 @@ same position across runs is what separates the loss moving from the examples
 getting easier, since each run is the same page and task shape with another
 name.
 
-### Teacher runs
+### Oracle demonstrations
 
-`scripts/teacher.mjs` records a run the coding agent drives itself. `start`
-creates the task and opens the page; `act --file <batch.json>` submits one
-batch of `actions`, a `note` and a `thinking` trace; `finish` closes the run.
-The batch runs through the same `ActionPlayer`/`CaptureService` path as the
-model's `act` tool, so every example is a real pointer position, a real result
-line and a real capture. Nothing is fabricated from an earlier run. The page may
-be well designed or deliberately awkward; the task is phrased the way a person
-would ask it, and the run is useful when it reads the screen, observes the
-result and adjusts.
+`scripts/curriculum/oracle.mjs` records a run for a generated page. It reads
+the page's `curriculum.json`, measures each control with
+`getBoundingClientRect()`, and submits one `mobile_use` call per step through
+the same `Agent.act` path a model turn uses. Every example is a real pointer
+position, result line and capture; nothing is fabricated from an earlier run.
+The assistant text is `Thought: ...` followed by the call, matching the mobile
+prompt, and it names the control's visible label and where it is drawn rather
+than its id or coordinates. The run ends with `terminate` and is verified,
+reviewed and rated automatically, so it enters the trainer as a teacher run.
 
-The `thinking` text is the grounded reasoning the target learns: it reads the
-capture and the previous result line, names the pointer's cell and the target's
-cell, and states the next embodied step. The trainer renders the target
-assistant turn through the same chat template and `BrowserPrompt.tools` the
-session uses, so the model learns the XML function-call dialect it is asked for
-and the `<think>` block before the call. A conversation records
-`"teacher": true`, which keeps its rating out of the active/candidate
-comparison while still supplying examples.
+`scripts/curriculum/` generates the pages, keeps the train and held-out
+families apart, and proposes mutations of pages the model only sometimes
+solves. Its `README.md` owns the commands and the split. A demonstration set is
+therefore reproducible from a seed:
 
 ```bash
-scripts/teacher.mjs start hello "Type Ada into the name field, tick the agree checkbox, then click Submit."
-scripts/teacher.mjs act --file /tmp/batch.json
-scripts/teacher.mjs finish "The page shows Hello Ada! ..."
-.agents/skills/agent-browser-test/scripts/verify hello
-.agents/skills/agent-browser-test/scripts/rate 100 "Every check passed from the page log."
+node scripts/curriculum/generate.mjs --seed 101 --count 4 --split train
+node scripts/curriculum/oracle.mjs curriculum-101-0
 ```
 
-### Compare two bases on one teacher set
+### What a demonstration has to show
 
-The 2B/4B comparison holds the data constant: one teacher set on the fixed
-hello page, generated once, copied into a second data directory with the
-absolute `imagePaths` rewritten, and rated identically. Each directory keeps
-its own `state.json`, `experience.json` and adapters, because a data directory
-names one candidate. The set is asked in rotating paraphrases and every
-environment requires the `language` check, so a run is evidence of grounded
-language, not only of the right page state.
-
-```bash
-.data/grounded-4b/    # 10 teacher runs, 40 examples, trained on the 4B
-.data/grounded-2b/    # the same runs, image paths rewritten, trained on the 2B
-.data/compare-4b/     # the earlier single-phrasing round, kept with its checkpoint
-```
-
-Both use `trainingPasses: 3` and `trainingSessionExamples: 40` (120 steps),
-`candidateAssignmentProbability: 0` so only `--adapter` chooses, and
-`candidateEvaluationRuns: 99` so the promotion gate cannot discard a candidate
-during the experiment. The checkpoints stay under
-`.data/compare-<base>/adapters/<candidate-id>/`; they are data, not session
-artifacts, and are not removed with a test run. A winner is carried into the
-default store by copying its directory into `.data/adapters/` and naming it as
-`active` in `.data/adapters/state.json`.
-
-| base | candidate | hyperparameters |
-| --- | --- | --- |
-| Qwen3.5-4B-MLX-4bit | `candidate-1796275647` (grounded round) | rank 8, scale 2, lr 1e-5, 3 passes |
-| Qwen3.5-4B-MLX-4bit | `candidate-1796273478` (earlier round, stopped) | rank 8, scale 2, lr 1e-5, 3 passes |
-
-Held-out tasks (`hello-hedy`, `hello-ruth`, and a fresh copy of
-`examples/hello/site`) are run three times per adapter with `--adapter`
-pinned, and `verify` decides the pass rate. Before any adapter, the 4B base
-passed `hello-hedy` 100% once (5 turns). The adapter runs and the 2B side are
-the remaining work.
+1. one action per step: press the control, then type in the next step;
+2. a click whose point is inside the control, near its middle;
+3. `press none` in the result means the press hit nothing: move and press
+   again before typing;
+4. never press twice at the same point without reading the result;
+5. close from the page: name what the page shows, then call `terminate`;
+6. a thought that names the visible control and its position, so the target
+   teaches grounded language rather than a restatement of the task.
 
 ### Run a session
 
@@ -494,37 +413,31 @@ corpus.
 
 A corpus also carries the system prompt and the page it was collected on: the
 window, the capture and the assistant turn are stored as rendered, so a change to
-`BrowserPrompt.system` or to an example page's styling leaves the stored examples
+`MobilePrompt.txt` or to an example page's styling leaves the stored examples
 showing a page and a prompt the app no longer produces. Collect a fresh teacher
 set after such a change instead of training on the older bytes.
 
 A new base starts from a new teacher set, which costs no generation:
 
 ```bash
-scripts/build-app.sh                       # outside the sandbox
+SWIFT_BUILD_FLAGS=--disable-sandbox scripts/build-app.sh   # inside a sandbox
 tail -f .data/app.log &                    # a second terminal
-scripts/teacher-session.mjs --count 12     # stage, run, verify, review
+node scripts/curriculum/generate.mjs --seed 101 --count 4 --split train
+for name in $(ls .data/environments); do
+  node scripts/curriculum/oracle.mjs "$name"
+done
 ```
 
-`teacher-session` leaves each run unrated so the trainer stays idle until the
-operator judges it. Rate a run with `--run` when the current-run pointer is on
-another one:
-
-```bash
-.agents/skills/agent-browser-test/scripts/rate 90 "closed on the page's own confirmation" \
-  --run .data/trajectories/<run>
-```
-
-Each teacher run contributes four assistant `act` turns and
-`trainingSessionExamples` counts turns, so ten runs is the minimum for the
-default forty and twelve leaves room for a turn the critic marks as context.
+Each oracle run is verified, reviewed and rated 95, so the trainer collects it
+without an operator in the loop. `trainingSessionExamples` counts assistant
+turns, and a form takes five: click, type, tick, submit, terminate.
 
 #### The 9B base
 
 The training base is `Qwen3.5-9B-4bit` (5.6 GB, 32 layers, hidden size 4096,
 affine 4-bit). The choice rests on what the smaller snapshots showed: at 0.8B
 both adapters lost the call schema that their own bases kept, and a 4B base
-passes `hello-hedy` 100% once with no adapter at all. The 9B is the next step up
+passed a hand-written form once with no adapter at all. The 9B is the next step up
 in capacity, not a measured improvement. A LoRA adapter is valid only on the
 base it was trained from, so the loop, the trainer and any evaluation of it
 must load the same snapshot; `MLX_QWEN_FOUR_GDN=0`, set by
@@ -612,13 +525,13 @@ required number of pairs and a positive success and preference margin.
 
 #### One run is one sample
 
-The pointer returns to the middle cell at the start of every task, so two runs
-of one task differ in the model and nothing else. They still differ: from that
-same start on `hello-hedy`, the 4B base read the row-3 name box correctly in
-`20261204-182324`, `20261204-182917` and `20261204-183450`, and built the whole
-form onto the pointer's own cell — name at K7, agreement at K8, submit at K9 —
-in `20261204-174949` and `20261204-174223`. One run per side is a coin toss. A
-comparison is three runs per side, the same task text on both, and a pass rate.
+Each task starts from the same page, so two runs of one task differ in the
+model and nothing else. They still differ: the 9B base completed the generated
+form, choice and dialog pages on its first attempt, reached the below-fold form
+after two swipes, and then pressed submit three times after the confirmation;
+the same snapshot has also missed a hand-written field entirely. One run per
+side is a coin toss, so a comparison is three runs per side with the same task
+text and a pass rate.
 
 ### Stop a session
 
@@ -633,46 +546,6 @@ session ever starts again until it is removed. The trajectories themselves
 stay, so the examples are rebuilt on the next launch; nothing needs
 generating twice.
 
-### What the teacher data has to teach
-
-Run `20261129-142446-hello-786C86` is the failure this data is aimed at. The
-page was correct for the goal, the pointer counted exactly as asked, and the
-model still failed:
-
-- it moved one cell per turn — `(-5,-1)`, `(-3,-1)`, `(-1,-1)` — instead of
-  counting once to the control;
-- its first three batches moved without pressing, then it pressed without
-  moving, five times at the same point;
-- it stopped at `(32, 150)`, which was outside every control at the time, and
-  kept clicking there;
-- every result carried `focus none`, and it typed twice into nothing without
-  reacting;
-- it reported "Clicking the Submit button" while the pointer was in the empty
-  margin, and never quoted the page.
-
-Run `20261129-144243-hello-43FA33`, with cell names back as the vocabulary, went
-back to four batches and reached two of the three controls — the agreement row
-(`focus input#agree`) and the button (`#submit`) — and still failed, twice over:
-it pressed the name field's *label* row, which this engine focuses only for
-checkboxes, and it reported success by reading the error text off the page
-("The form now shows 'Please enter a name' which indicates the submission was
-processed"). So the habits above stand, and two more join them: press the
-control's own box, not the text above it, and never report success from a page
-that is asking for something.
-
-So a teacher example has to show the habit, not just the endpoint:
-
-1. one batch per sub-task: move, press and type together, then look;
-2. one move that lands inside the control, preferably near its middle;
-3. `focus none` in the result means the press hit nothing: move, then press;
-4. never press twice at the same point without moving;
-5. close from the page: quote what the page shows (`Hello Ada!`), never a
-   restatement of the actions that were sent;
-6. moving is not acting: a move changes nothing until a press follows it, so a
-   batch that moves and then types must press in between. The result says so
-   outright — `press none, focus none (the keys went nowhere)` — and run
-   `20261129-145222-hello-DA3D0E` shows the base model doing it anyway.
-
 ### Known limits
 
 - A 9B training step does not get through on this 16 GB machine. With the forty
@@ -685,6 +558,14 @@ So a teacher example has to show the habit, not just the endpoint:
   is text rather than image — one 768-pixel capture is about 730 of the 2.8–4.8k
   tokens — so shrinking captures is not the lever; the prefill and the wider
   backward pass are.
+- A training run started directly in the coding agent's sandbox fails at its
+  first MLX call with `Unable to build metal library from source` and
+  `unable to open output file .../com.apple.metalfe/monolithic_metal.pcm:
+  Operation not permitted`. Inference can still run because its kernels are
+  already built; the training step asks the Metal compiler service for a
+  variant the sandbox cannot cache. Start the app outside the sandbox for a
+  session. The corpus and its prefix check pass before this point: the failure
+  is the compiler cache, not the example rendering.
 - The engine's helper processes can die in the middle of a session. A teacher
   set then fails at the next `Agent.startTask` with `navigation failed: failed
   to send navigate command: sending on a disconnected channel`, while the app
@@ -708,11 +589,6 @@ every turn.
   keystrokes reach the page and the field stays empty. Until a campaign returns a
   positive margin, a session is evidence that the training step runs, not that it
   improves the policy.
-- The loss fits while the call schema breaks, so the next lever is the output
-  contract rather than more steps. A grammar over the `act` batch, or a
-  validate-and-repair retry, would stop a session from rewriting the shape it
-  was meant to reinforce; another pass over the same forty examples is what
-  broke it.
 - Runs recorded before the identity contract cannot be migrated. They carry no
   `run-identity.json`, and `verify` refuses such a run, so the corpus is
   regenerated rather than re-verified: every record in the current ledger sits
@@ -742,13 +618,14 @@ every turn.
   checkout still needs a completed multi-pair candidate evaluation. A pair
   costs two runs of one task, so
   `candidateEvaluationRuns` pairs is twice that many runs.
-- The training set still comes from the fixed hello page. The agent has seen
-  no crowded or misleading layout, and a policy trained here says nothing about
-  how it behaves on one until recovery pages enter the set.
-- Teacher tasks name the control and the value. Goal-only tasks (`Log in
-  Grace`, `Find the cheapest plan`) are the next curriculum; they need outcome
-  checks that accept several paths and a step critic that judges local
-  progress against the goal.
+- The first mixed curriculum session has not produced a trained adapter on this
+  machine: its 28 oracle examples passed admission and rendered, and the run
+  stopped at the sandbox's Metal cache. A session started outside the sandbox
+  is the next measurement.
+- The generated pages are still small forms, choices, dialogs and one
+  below-fold layout. A policy trained here has not met a crowded list, a menu,
+  a canvas or a page whose confirmation is the only evidence; the held-out
+  families are a guard, not a curriculum.
 - A recovery run must be paired with a correct run. Filtering the miss out of
   the targets leaves the correction's window starting after the miss, so the
   initial state has no example unless another run supplies it.
@@ -767,20 +644,20 @@ every turn.
   the page's trace, so a click on a label's words counts as a pointer miss in
   `verify` even though it toggled the control. Give a target text an id, or read
   the click as a hit only when the trace names an element.
-- `getBoundingClientRect` returns a zero rect for every element in this engine,
-  so `scripts/cells` reports no targets, and `element.focus()` leaves
-  `document.activeElement` null. The engine's pointer press is the reliable
-  account: press a cell centre in a teacher batch and read the `press`/`focus`
-  result lines. The harness records those events itself rather than asking the
-  page. These are `formal-web` gaps, not the harness's contract: fix them in
-  the engine repository with an engine test, and delete the harness workaround
-  once the engine provides the API. A workaround that remains is temporary and
-  recorded here as such.
-- `verify`'s `language` check reads the trajectory: every `act`'s thought and
-  note must name the cell it moves to and the control the previous result line
-  reported, and the final report must name the page's confirmation. A run that
-  fails it cannot score a success or supply examples. Paraphrased tasks are in
-  the teacher set; an absent-control task is the remaining data work.
+- `getBoundingClientRect` now returns the layout rectangle, including the
+  per-line fragments of a non-atomic inline element, after a style and layout
+  flush. The pin names the engine revision that carries the fix, and
+  `tests/formal/tests/get-bounding-client-rect.html` covers parsed, mutated,
+  inserted, detached and hidden elements. `document.elementFromPoint` and
+  `element.focus()` are still missing; the harness keeps its page-side press
+  and focus observer, and `scripts/cells` keeps its smallest-containing-rect
+  hit test.
+- `verify`'s `language` check has two shapes. A desktop `act` batch must name
+  the cell it moves to and the control the previous result line reported; a
+  `mobile_use` thought is checked against the visible labels an environment
+  declares in `test.json`, and a generated page does not require the check.
+  The final report rule still reads a desktop run; a mobile run closes with
+  `terminate`, which carries no text.
 
 - Fused GDN Qwen3.5 projections cannot serve LoRA adapters in this MLX
   snapshot. Loading one with the fusion enabled previously aborted in the
@@ -795,26 +672,6 @@ every turn.
   and the test skill now fail before model loading unless the process uses
   `MLX_QWEN_FOUR_GDN=0`; the app and test launcher set the unfused mode
   explicitly. The library fix still belongs in `mlx-swift-lm`.
-- A 40-example session does not install the call grammar. Both 0.8B snapshots
-  were trained on the same hello set — 10 rated teacher runs, 3 passes, 120
-  steps — and neither ended with a usable batch shape.
-  `Qwen3.5-0.8B-4bit` (loss 1.6133 → 0.8646, final `step_loss` 0.4439, 1.69 GB
-  peak, about 9 s a step) started from a base that already put the action
-  object one level too high and after the session blended the `act` and
-  `capture` schemas: batches of `{cell, text}` entries with no `type`, plus a
-  `capture` key inside `actions`, repeated unchanged for nine steps while the
-  pointer stayed in K7. `Qwen3.5-0.8B-8bit` (loss 1.6354 → 0.8277, 2.05 GB peak,
-  5.6 s a step) started from a base that emits a well-formed
-  `move`/`type`/`click` batch and lost that shape: `{cell, text}` entries with
-  the click and drag fields lifted to the top level, typing the page's own text
-  ("Hedy", "agree to the greeting", "Submit") into A1..A6 while every result
-  line said `press none, focus none`; its single press, late in the run, landed
-  on `div#result`.
-  On the same task in the same data directory the 8-bit base keeps the schema
-  and aims each press at the page's title, C1, which reads `press h1`, and
-  types into it without a caret; the adapter never moves the pointer at all. A
-  session this size fits the loss; it does not fit the grammar, and the base
-  snapshot keeps more of the call shape than either candidate does.
 - The trainer pauses new sessions while a candidate is awaiting isolated
   evaluation. The import and paired promotion path needs a completed
   multi-pair campaign before its long-run behavior can be treated as evidence.

@@ -209,6 +209,10 @@ public actor ModelRuntime {
         configuration.imageDimension
     }
 
+    public nonisolated var thinkingEnabled: Bool {
+        configuration.thinking
+    }
+
     public nonisolated var modelSnapshotFingerprint: String {
         Self.modelConfigurationFingerprint(directory: configuration.modelDirectory)
     }

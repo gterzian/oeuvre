@@ -152,12 +152,23 @@ export async function buildRunIdentity(runMeta, overrides = {}) {
     record.siteLabel ?? conversation.siteLabel ?? runMeta.siteLabel ?? runMeta.name ?? ""
   );
   const adapter = String(conversation.adapterID ?? record.adapter ?? "base");
+  // A generated page declares its split. A held-out family is never training
+  // data, even when the run came from a model rather than the oracle.
+  const curriculum = await readJSON(join(environmentDir(runMeta.name), "curriculum.json"));
+  const heldout = curriculum?.split === "heldout";
   const evaluation = overrides.evaluation
-    ?? process.env.AGENT_BROWSER_EVALUATION === "1";
-  const split = overrides.split ?? (evaluation ? "test" : "development");
-  const cohortID = overrides.cohortID
+    ?? (heldout || process.env.AGENT_BROWSER_EVALUATION === "1");
+  let split = overrides.split
+    ?? (heldout ? "test" : evaluation ? "test" : "development");
+  let trainingAllowed = overrides.trainingAllowed ?? !evaluation;
+  let cohortID = overrides.cohortID
     ?? process.env.AGENT_BROWSER_EVALUATION_COHORT
-    ?? (evaluation ? null : `development-${conversation.id}`);
+    ?? (heldout ? `heldout-${conversation.id}` : evaluation ? null : `development-${conversation.id}`);
+  if (heldout) {
+    split = "test";
+    trainingAllowed = false;
+    cohortID = cohortID ?? `heldout-${conversation.id}`;
+  }
   if (evaluation && !cohortID) {
     throw new Error("Evaluation runs require AGENT_BROWSER_EVALUATION_COHORT.");
   }
@@ -177,7 +188,7 @@ export async function buildRunIdentity(runMeta, overrides = {}) {
     suiteTaskID: overrides.suiteTaskID ?? process.env.AGENT_BROWSER_SUITE_TASK_ID ?? null,
     cohortID,
     split,
-    trainingAllowed: overrides.trainingAllowed ?? !evaluation,
+    trainingAllowed,
     recordHash: await fileHash(join(runDirectory, "record.json")),
     conversationHash: await fileHash(join(runDirectory, "conversation.json")),
   };

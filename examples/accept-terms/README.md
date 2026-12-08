@@ -104,16 +104,18 @@ Face, then `scripts/convert-model.sh` with the bit width as its third argument.
   `terminate`, has not been recorded. The clean episode that exists
   (`20261208-182011-accept-terms-124D51`, `verify` 100%) is the stock
   `Qwen3.5-9B-4bit` under the same mobile protocol.
-- `verify`'s `language` check is desktop-only: it looks for `act`, `cell` and
-  `note`. Mobile runs need either that check skipped or a mobile equivalent
-  that names the control the result line reported.
-- The trainer and teacher paths still speak the desktop protocol
-  (`BrowserPrompt.tools`, `act`). A mobile trajectory must not enter a desktop
-  training session.
+- `verify`'s `language` check has a mobile branch only when an environment
+  declares visible labels in `test.json`; this page declares none, so its runs
+  are scored by the goal check alone.
+- The trainer speaks `mobile_use`. A mobile trajectory now enters a mobile
+  training session; the desktop `act` path and its prompt are gone.
 - `run-app-test.sh` forces `--unfused-gdn` and decode runs at about 17 tokens a
   second. The skill's `ensureApp`/`connectCDP` also require the metadata flag,
   so a fused base run cannot be reused by the skill.
 - The app viewport is fixed at 1280 by 720 landscape. A portrait or narrower
   viewport is the untested variable for a policy trained on phone screenshots.
+- `getBoundingClientRect` now returns current layout rects, so a page can
+  measure its own controls; `document.elementFromPoint` and `element.focus()`
+  remain missing.
 - The snapshot's system prompt is OpenMobile-2's, under Apache-2.0; the
   repository `LICENSE` records that file.

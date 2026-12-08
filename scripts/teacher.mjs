@@ -9,13 +9,14 @@
 //
 // Usage:
 //   scripts/teacher.mjs start <name> "<task>"
-//   scripts/teacher.mjs act --file <batch.json>
-//   scripts/teacher.mjs act --actions '<json>' --note '<text>' --thinking '<text>'
+//   scripts/teacher.mjs act --file <call.json>
+//   scripts/teacher.mjs act --call '<json>' --thinking '<text>'
 //   scripts/teacher.mjs state
 //   scripts/teacher.mjs finish "<reply>"
 //   scripts/teacher.mjs stop
 //
-// A batch file is {"actions": [...], "note": "...", "thinking": "..."}.
+// A call file is one mobile_use call plus its reasoning, for example
+// {"action":"click","coordinate":[163,718],"thinking":"..."}.
 
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -44,7 +45,7 @@ const command = parsed.positional[0];
 
 function usage() {
   console.error(
-    "Usage: scripts/teacher.mjs start <name> \"<task>\" | act --file <batch.json> | state | finish \"<reply>\" | stop"
+    "Usage: scripts/teacher.mjs start <name> \"<task>\" | act --file <call.json> | state | finish \"<reply>\" | stop"
   );
   process.exit(2);
 }
@@ -164,21 +165,17 @@ async function start() {
 }
 
 async function act() {
-  let batch = null;
+  let call = null;
   const file = parsed.options.get("file");
   if (typeof file === "string") {
-    batch = JSON.parse(await readFile(file, "utf8"));
+    call = JSON.parse(await readFile(file, "utf8"));
   } else {
-    const actionsText = parsed.options.get("actions");
-    if (typeof actionsText !== "string") usage();
-    batch = {
-      actions: JSON.parse(actionsText),
-      note: parsed.options.get("note") ?? "",
-      thinking: parsed.options.get("thinking") ?? "",
-    };
+    const callText = parsed.options.get("call");
+    if (typeof callText !== "string") usage();
+    call = { ...JSON.parse(callText), thinking: parsed.options.get("thinking") ?? "" };
   }
-  if (!Array.isArray(batch.actions)) {
-    console.error("A batch needs an actions array.");
+  if (!call || typeof call.action !== "string") {
+    console.error("A call needs a mobile_use action.");
     process.exit(2);
   }
   const runMeta = await currentRun();
@@ -190,17 +187,13 @@ async function act() {
   try {
     const before = await client.send("Agent.getState");
     const beforeCount = (before.steps ?? []).length;
-    await client.send("Agent.act", {
-      actions: batch.actions,
-      note: batch.note ?? "",
-      thinking: batch.thinking ?? "",
-    });
+    await client.send("Agent.act", call);
     const state = await waitForState(
       client,
       (current) =>
-        (current.steps ?? []).length > beforeCount ||
-        current.status === "stopped" ||
-        current.status === "finished"
+        (current.steps ?? []).length > beforeCount
+        || current.status === "stopped"
+        || current.status === "finished"
     );
     const step = (state.steps ?? [])[state.steps.length - 1];
     console.log(
@@ -208,7 +201,6 @@ async function act() {
         {
           status: state.status,
           stepCount: state.stepCount,
-          note: step?.note ?? "",
           results: step?.results ?? [],
           captures: step?.captures ?? [],
         },

@@ -115,7 +115,6 @@ final class AgentService {
             }
             self.engine = bridge
             self.captureService = capture
-            let startupProtocol = LaunchOptions.shared.agentProtocol ?? settings.agentProtocol
             let modelRuntime = ModelRuntime(
                 configuration: .init(
                     modelDirectory: model,
@@ -123,7 +122,7 @@ final class AgentService {
                         ?? ModelRuntime.Configuration.defaultMaxTokens,
                     temperature: 0.2,
                     thinking: settings.thinkingEnabled,
-                    imageDimension: startupProtocol.captureDimension
+                    imageDimension: MobilePrompt.captureDimension
                 )
             )
             self.runtime = modelRuntime
@@ -202,24 +201,13 @@ final class AgentService {
         )
         captureService.updateViewport(viewport, grid: grid)
         captureService.resetPointer()
-        let protocolKind =
-            LaunchOptions.shared.agentProtocol ?? settings.agentProtocol
-        captureService.setOverlayEnabled(protocolKind.drawsCaptureOverlay)
+        captureService.setOverlayEnabled(false)
         let prompt: String
         do {
-            prompt = try protocolKind.systemPrompt(
-                PromptContext(
-                    viewportWidth: Int(viewport.width),
-                    viewportHeight: Int(viewport.height),
-                    columns: grid.columns,
-                    rows: grid.rows,
-                    recentCaptures: settings.recentCaptures,
-                    gridVisible: ProcessInfo.processInfo.environment["AGENT_BROWSER_GRID"] != "0"
-                )
-            )
+            prompt = try MobilePrompt.systemPrompt()
         } catch {
             AgentLog.write(
-                "system prompt load failed operation=start-task protocol=\(protocolKind.rawValue): \(error.localizedDescription)"
+                "system prompt load failed operation=start-task: \(error.localizedDescription)"
             )
             return ["error": error.localizedDescription]
         }
@@ -241,7 +229,6 @@ final class AgentService {
             adapterID: chosenAdapter,
             teacher: teacher,
             systemPrompt: prompt,
-            agentProtocol: protocolKind,
             grid: grid,
             viewport: viewport
         )
@@ -393,8 +380,7 @@ final class AgentService {
                 }
             }
             captureService.updateViewport(repaired.viewport, grid: repaired.grid)
-            let resumedProtocol = repaired.agentProtocol ?? .desktop
-            captureService.setOverlayEnabled(resumedProtocol.drawsCaptureOverlay)
+            captureService.setOverlayEnabled(false)
             engine.setNavigationScope(repaired.navigationScope)
             if let lastStep = repaired.steps.last,
                let pointerX = lastStep.pointerX,
@@ -488,7 +474,6 @@ final class AgentService {
                 $0.selectedAdapter(configured: settings.adapterID) ?? "base"
             } ?? settings.adapterID ?? "base",
             "teacher": record?.teacher ?? false,
-            "agentProtocol": (record?.agentProtocol ?? .desktop).rawValue,
             "sessionFingerprint": record?.sessionFingerprint ?? "",
             "turnLimit": settings.maxTaskTurns,
             "actionCount": record?.actionCount ?? 0,
@@ -553,12 +538,14 @@ final class AgentService {
             )
             return JSON.string(result)
         case "Agent.act":
-            guard let actions = object["actions"] as? [[String: Any]] else {
-                return JSON.string(["error": "actions is required"])
+            var arguments = object
+            arguments.removeValue(forKey: "thinking")
+            arguments.removeValue(forKey: "authToken")
+            guard arguments["action"] is String else {
+                return JSON.string(["error": "action is required"])
             }
-            let note = object["note"] as? String ?? ""
             let thinking = object["thinking"] as? String ?? ""
-            currentLoop?.submitTeacherBatch(actions: actions, note: note, thinking: thinking)
+            currentLoop?.submitTeacherBatch(arguments: arguments, thinking: thinking)
             return "{}"
         case "Agent.finishTask":
             let reply = object["reply"] as? String ?? ""
@@ -752,7 +739,6 @@ struct LaunchOptions {
     var startupURL: String?
     var dataDirectory: String?
     var modelDirectory: String?
-    var agentProtocol: AgentProtocol?
     var maxTokens: Int?
     var cdpFullAccess =
         ProcessInfo.processInfo.environment["AGENT_BROWSER_CDP_FULL_ACCESS"] == "1"
@@ -762,11 +748,6 @@ struct LaunchOptions {
 
     static let shared: LaunchOptions = {
         var options = LaunchOptions()
-        if let raw = ProcessInfo.processInfo.environment["AGENT_BROWSER_PROTOCOL"],
-           let protocolKind = AgentProtocol(rawValue: raw)
-        {
-            options.agentProtocol = protocolKind
-        }
         var arguments = CommandLine.arguments.dropFirst()
         while let argument = arguments.popFirst() {
             switch argument {
@@ -801,14 +782,6 @@ struct LaunchOptions {
                 if options.modelDirectory?.isEmpty != false {
                     options.parseError = "--model requires a value."
                 }
-            case "--protocol":
-                guard let value = arguments.popFirst(),
-                      let protocolKind = AgentProtocol(rawValue: value)
-                else {
-                    options.parseError = "--protocol requires desktop or mobile."
-                    continue
-                }
-                options.agentProtocol = protocolKind
             case "--max-tokens":
                 guard let value = arguments.popFirst() else {
                     options.parseError = "--max-tokens requires a value."

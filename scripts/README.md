@@ -15,7 +15,9 @@
   developed on; conversion still works, but the app cannot load it there. The
   source snapshot is read only.
 - `build-app.sh` builds the Swift app and assembles `dist/Agent Browser.app`,
-  including the helper executables and the MLX resource bundles.
+  including the helper executables and the MLX resource bundles. Set
+  `SWIFT_BUILD_FLAGS=--disable-sandbox` when the build runs inside another
+  sandbox, where SwiftPM cannot apply its own.
 - `run-app.sh` runs the development bundle with the model and extension
   directories filled in.
 - `stop-app.sh` stops every known Agent Browser binary so a test run starts
@@ -31,21 +33,6 @@
   the same window and target, which makes the loss and `peak=` comparable
   across steps; its ratings record `"synthetic": true` and it never writes
   into the pool a real session trains from.
-- `teacher-session.mjs` drives `teacher.mjs` over a list of names: it stages one
-  environment per name, runs the same four batches through the app, quotes each
-  step's real result line into the next step's thinking, verifies the run and
-  leaves it unrated so nothing trains until an operator rates it. Every run
-  ends with a bound `run-identity.json` and a mechanical `step-reviews.json`,
-  which is what the trainer's admission contract requires. The task is
-  asked in rotating paraphrases, so the set carries more than one instruction
-  shape, and the environment's checks include the required `language` check.
-  The name list and batch texts live in the script; `--count` and
-  `--start-index` pick the slice.
-- `teacher-recovery.mjs` stages one run that presses a cell outside the name
-  field, quotes the page's miss line, then moves to the control and completes
-  the form. It verifies and rates the run. The miss stays in the trajectory as
-  context; `verify` writes the step review and the critic marks it
-  `train: false`, so the correction is the example.
 - `run-suite.mjs` requires a separate, trainer-disabled data directory. It
   binds every attempt to an immutable run identity, publishes the cohort
   manifest as each run earns an identity — `verify --strict` checks a run's
@@ -55,11 +42,15 @@
   `heldout-v1.json` covers form, credential and search task families; a suite for
   one family can live in the data directory, where both legs of a comparison can
   read it.
-- `teacher.mjs` records a teacher run through the app's `Agent` domain. `start`
-  creates the task, `act --file <batch.json>` submits one batch of `actions`,
-  a `note` and a grounded `thinking` trace through the same pointer, result-line
-  and capture path the model uses, and `finish` closes the run. The examples
-  are real observations, so the trainer learns the harness's own formats.
+- `teacher.mjs` records a teacher run through the app's `Agent` domain.
+  `start` creates the task, `act --file <call.json>` submits one `mobile_use`
+  call with its grounded reasoning through the same pointer, result-line and
+  capture path the model uses, and `finish` closes the run. The examples are
+  real observations, so the trainer learns the harness's own formats.
+- `curriculum/` generates seeded pages, demonstrates them with a scripted
+  oracle and proposes mutations of the pages the model only sometimes solves.
+  Its `README.md` owns the commands, the train/held-out split and the
+  scrolling rule.
 
 ## Suites
 

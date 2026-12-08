@@ -27,8 +27,7 @@ final class AgentLoop: @unchecked Sendable {
     private var pendingTeacherBatches: [TeacherBatch] = []
 
     private struct TeacherBatch {
-        var actions: [[String: Any]]
-        var note: String
+        var arguments: [String: Any]
         var thinking: String
     }
     private var status: TaskStatus
@@ -112,12 +111,13 @@ final class AgentLoop: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// One teacher batch. It runs through the same execution path as a model
-    /// turn, so the conversation records the real result lines and captures.
-    func submitTeacherBatch(actions: [[String: Any]], note: String, thinking: String) {
+    /// One teacher `mobile_use` call. It runs through the same execution path
+    /// as a model turn, so the conversation records the real result lines and
+    /// captures.
+    func submitTeacherBatch(arguments: [String: Any], thinking: String) {
         guard teacher else { return }
         lock.lock()
-        pendingTeacherBatches.append(TeacherBatch(actions: actions, note: note, thinking: thinking))
+        pendingTeacherBatches.append(TeacherBatch(arguments: arguments, thinking: thinking))
         lock.unlock()
     }
 
@@ -168,28 +168,23 @@ final class AgentLoop: @unchecked Sendable {
                     AppPaths.adapters.appendingPathComponent(id, isDirectory: true)
                 }
             )
-            if agentProtocol == .mobile {
-                // The mobile prompt puts the initial screenshot in the first
-                // user message, together with the task, rather than in a
-                // separate capture turn.
-                let hasInitialScreenshot = record.messages.contains {
-                    $0.role == "user" && $0.step == 0 && !$0.imagePaths.isEmpty
-                }
-                if !hasInitialScreenshot {
-                    let capture = await captureService.captureAfterActions(step: 0)
-                    if let taskMessage = conversation.current.messages.first(where: {
-                        $0.role == "user" && $0.step == 0
-                    }), attachCapture(capture, to: taskMessage.id, step: 0) == nil {
-                        throw StorageError.operation(
-                            "attach the initial screenshot",
-                            path: conversation.directory.path,
-                            reason: "the capture could not be written"
-                        )
-                    }
-                }
-            } else if !resume || record.messages.last?.isCapture != true {
+            // The prompt puts the initial screenshot in the first user
+            // message, together with the task, rather than in a separate
+            // capture turn.
+            let hasInitialScreenshot = record.messages.contains {
+                $0.role == "user" && $0.step == 0 && !$0.imagePaths.isEmpty
+            }
+            if !hasInitialScreenshot {
                 let capture = await captureService.captureAfterActions(step: 0)
-                try appendCapture(capture, step: 0, resultText: "Initial capture.")
+                if let taskMessage = conversation.current.messages.first(where: {
+                    $0.role == "user" && $0.step == 0
+                }), attachCapture(capture, to: taskMessage.id, step: 0) == nil {
+                    throw StorageError.operation(
+                        "attach the initial screenshot",
+                        path: conversation.directory.path,
+                        reason: "the capture could not be written"
+                    )
+                }
             }
             await loop()
         } catch {
@@ -227,7 +222,7 @@ final class AgentLoop: @unchecked Sendable {
                     try await runtime.promptTokenCount(
                         systemPrompt: record.systemPrompt,
                         history: ModelRuntime.PromptHistory(messages),
-                        tools: agentProtocol.tools
+                        tools: []
                     )
                 }
             } catch {
@@ -250,7 +245,7 @@ final class AgentLoop: @unchecked Sendable {
                 reply = try await runtime.generate(
                     systemPrompt: record.systemPrompt,
                     history: window.messages,
-                    tools: agentProtocol.tools,
+                    tools: [],
                     thinking: retriedWithoutThinking ? false : nil
                 )
                 // Decode rate is what the snapshot's weights cost per token; the
@@ -375,26 +370,32 @@ final class AgentLoop: @unchecked Sendable {
                 if Task.isCancelled || isStopped { return }
                 let step = max(1, conversation.current.stepCount + 1)
                 conversation.update { $0.turnCount = ($0.turnCount ?? 0) + 1 }
-                let arguments: [String: JSONValue] = [
-                    "actions": JSONValue.from(batch.actions),
-                    "note": JSONValue.from(batch.note),
-                ]
+                let arguments = batch.arguments.mapValues { JSONValue.from($0) }
                 let call = ToolCall(
-                    function: .init(name: "act", arguments: arguments),
+                    function: .init(name: "mobile_use", arguments: arguments),
                     id: "teacher-\(step)"
                 )
+                // The mobile prompt asks for `Thought:` in the assistant text
+                // before the call, not a separate reasoning block.
+                let content = batch.thinking.isEmpty
+                    ? ""
+                    : "Thought: " + batch.thinking.trimmingCharacters(in: .whitespacesAndNewlines)
                 conversation.append(
                     StoredMessage(
                         role: "assistant",
-                        content: "",
+                        content: content,
                         toolCalls: [
-                            StoredToolCall(name: "act", arguments: arguments, id: call.id)
+                            StoredToolCall(name: "mobile_use", arguments: arguments, id: call.id)
                         ],
-                        step: step,
-                        thinking: batch.thinking.isEmpty ? nil : batch.thinking
+                        step: step
                     )
                 )
-                if await execute(calls: [call], step: step, duration: 0).repeatedStop {
+                let outcome = await execute(calls: [call], step: step, duration: 0)
+                if let terminal = outcome.terminal {
+                    finish(status: terminal.status, reply: terminal.reply)
+                    return
+                }
+                if outcome.repeatedStop {
                     finishForRepeatedState()
                     return
                 }
@@ -461,21 +462,16 @@ final class AgentLoop: @unchecked Sendable {
                 step: step
             )
             conversation.append(message)
-            if agentProtocol == .mobile {
-                // The mobile prompt says the environment returns a tool message
-                // containing the resulting screenshot, so the image belongs to
-                // the result rather than to a following user message.
-                if let capture = result.capture,
-                   let path = attachCapture(capture, to: message.id, step: step)
-                {
-                    mobileCapturePaths.append(path)
-                    lastMobileCapture = capture
-                }
-                captures.append(contentsOf: result.additionalCaptures)
-            } else {
-                captures.append(contentsOf: result.additionalCaptures)
-                if let capture = result.capture { captures.append(capture) }
+            // The prompt says the environment returns a tool message
+            // containing the resulting screenshot, so the image belongs to the
+            // result rather than to a following user message.
+            if let capture = result.capture,
+               let path = attachCapture(capture, to: message.id, step: step)
+            {
+                mobileCapturePaths.append(path)
+                lastMobileCapture = capture
             }
+            captures.append(contentsOf: result.additionalCaptures)
             recordEntry(
                 DebugEntry(
                     step: step,
@@ -565,145 +561,11 @@ final class AgentLoop: @unchecked Sendable {
         var terminal: TaskTerminal?
     }
 
-    /// The protocol the current run was started under. It is recorded in the
-    /// conversation so a resumed run keeps the vocabulary it began with.
-    private var agentProtocol: AgentProtocol {
-        conversation.current.agentProtocol ?? .desktop
-    }
-
     private func apply(call: ToolCall, step: Int) async -> ToolOutcome {
         let arguments = call.function.arguments.mapValues { $0.anyValue }
         switch call.function.name {
-        case "act":
-            observe()
-            let note = arguments["note"] as? String ?? ""
-            let actions = ActionParser.parse(arguments: arguments)
-            let batchID =
-                "\(conversation.current.id)-step-\(step)-\(call.id ?? UUID().uuidString)"
-            if actions.count > settings.maxActionsPerBatch {
-                let capture = await captureService.captureAfterActions(step: step)
-                let reason =
-                    "batch has \(actions.count) actions; the configured maximum is \(settings.maxActionsPerBatch)"
-                conversation.beginBatch(
-                    ActionBatchRecord(
-                        id: batchID,
-                        toolCallID: call.id,
-                        step: step,
-                        phase: .recoveryRequired,
-                        createdAt: Date(),
-                        receipts: [],
-                        settlement: capture.settlement,
-                        recoveryReason: reason
-                    )
-                )
-                return ToolOutcome(
-                    resultText: "act: rejected, \(reason). No action in the batch ran.\n\(capture.caption)\nA capture follows.",
-                    resultLines: ["act batch rejected: \(reason)"],
-                    capture: capture,
-                    note: note,
-                    batchID: batchID,
-                    actionFingerprint: actionFingerprint(arguments)
-                )
-            }
-            if let partialRejection = ActionParser.partialRejection(
-                arguments: arguments,
-                parsedCount: actions.count
-            ) {
-                let capture = await captureService.captureAfterActions(step: step)
-                conversation.beginBatch(
-                    ActionBatchRecord(
-                        id: batchID,
-                        toolCallID: call.id,
-                        step: step,
-                        phase: .recoveryRequired,
-                        createdAt: Date(),
-                        receipts: [],
-                        settlement: capture.settlement,
-                        recoveryReason: partialRejection
-                    )
-                )
-                return ToolOutcome(
-                    resultText: "act: rejected, \(partialRejection).\n\(capture.caption)\nA capture follows.",
-                    resultLines: ["act batch rejected: \(partialRejection)"],
-                    capture: capture,
-                    note: note,
-                    batchID: batchID,
-                    actionFingerprint: actionFingerprint(arguments)
-                )
-            }
-            if actions.isEmpty {
-                // A model that gets the arity wrong repeats the same call until
-                // the task stops, so the rejection names what arrived and what
-                // was expected instead of only reporting that nothing happened.
-                let diagnosis = ActionParser.rejection(arguments: arguments)
-                let capture = await captureService.captureAfterActions(step: step)
-                let batch = ActionBatchRecord(
-                    id: batchID,
-                    toolCallID: call.id,
-                    step: step,
-                    phase: .recoveryRequired,
-                    createdAt: Date(),
-                    receipts: [],
-                    settlement: capture.settlement,
-                    recoveryReason: diagnosis
-                )
-                conversation.beginBatch(batch)
-                let lines = [
-                    "action grid \(gridDescription(captureService.grid))",
-                    "no valid actions: rejected, \(diagnosis)",
-                ]
-                return ToolOutcome(
-                    resultText: "\(lines.joined(separator: "\n"))\n\(capture.caption)\nA capture follows.",
-                    resultLines: lines,
-                    capture: capture,
-                    note: note,
-                    batchID: batchID,
-                    actionFingerprint: actionFingerprint(arguments)
-                )
-            }
-            return await runBatch(
-                actions: actions,
-                note: note,
-                batchID: batchID,
-                step: step,
-                toolCallID: call.id,
-                fingerprint: actionFingerprint(arguments)
-            )
-
         case "mobile_use":
             return await applyMobile(arguments: arguments, call: call, step: step)
-
-        case "capture":
-            guard browserScopeAllowsCurrentURL() else {
-                return ToolOutcome(
-                resultText: "capture rejected: the current page is outside the task navigation scope.",
-                resultLines: ["capture rejected"],
-                capture: nil,
-                note: nil
-                )
-            }
-            let rawRegion = arguments["region"] as? String
-            let region = parseRegion(rawRegion)
-            if let rawRegion,
-               !rawRegion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               region == nil
-            {
-                return ToolOutcome(
-                resultText: "capture rejected: \(rawRegion) is outside the active action grid \(gridDescription(captureService.grid)). No capture coordinate system changed.",
-                resultLines: ["capture region rejected"],
-                capture: nil,
-                note: nil
-                )
-            }
-            let frames = Int((arguments["frames"] as? NSNumber)?.intValue ?? 1)
-            let captures = await captureService.captureNow(step: step, region: region, frames: frames)
-            return ToolOutcome(
-                resultText: "Capture follows. \(captures.last?.caption ?? "")",
-                resultLines: ["capture requested"],
-                capture: captures.last,
-                additionalCaptures: Array(captures.dropLast()),
-                note: nil
-            )
 
         default:
             return ToolOutcome(
@@ -800,7 +662,7 @@ final class AgentLoop: @unchecked Sendable {
             )
         case .swipe(let start, let end):
             return await runBatch(
-                actions: [.drag(from: viewportTarget(start), to: viewportTarget(end))],
+                actions: [.swipe(from: viewportTarget(start), to: viewportTarget(end))],
                 note: "",
                 batchID: batchID,
                 step: step,
@@ -1085,22 +947,11 @@ final class AgentLoop: @unchecked Sendable {
             default: return false
             }
         }
-        var lines: [String]
-        let result: String
-        if agentProtocol == .mobile {
-            // The mobile prompt has no grid, pointer or caption vocabulary:
-            // the screenshot in the tool message is the observation.
-            lines = receipts.map(\.resultLine)
-            lines.append(observationLine(typedKeys: typedKeys))
-            result = "\(lines.joined(separator: "\n"))\nA screenshot follows."
-        } else {
-            lines = ["action grid \(gridDescription(batchGrid))"]
-            lines.append(contentsOf: receipts.map(\.resultLine))
-            lines.append(captureService.pointer.describe(in: batchGrid))
-            lines.append(observationLine(typedKeys: typedKeys))
-            result =
-                "\(lines.joined(separator: "\n"))\n\(capture?.caption ?? "capture unavailable")\nA capture follows."
-        }
+        // The prompt has no grid, pointer or caption vocabulary: the
+        // screenshot in the tool message is the observation.
+        var lines = receipts.map(\.resultLine)
+        lines.append(observationLine(typedKeys: typedKeys))
+        let result = "\(lines.joined(separator: "\n"))\nA screenshot follows."
         return ToolOutcome(
             resultText: result,
             resultLines: lines,
@@ -1143,12 +994,12 @@ final class AgentLoop: @unchecked Sendable {
               window.__agentBrowserObservation.focusName = name(event.target);
               window.__agentBrowserObservation.focusTarget = event.target;
               window.__agentBrowserObservation.focusState = "current";
-              window.__agentBrowserObservation.focusAt = performance.now();
+              window.__agentBrowserObservation.focusAt = Date.now();
             }, true);
             document.addEventListener("focusout", (event) => {
               if (window.__agentBrowserObservation.focusTarget === event.target) {
                 window.__agentBrowserObservation.focusState = "last-observed";
-                window.__agentBrowserObservation.focusAt = performance.now();
+                window.__agentBrowserObservation.focusAt = Date.now();
               }
             }, true);
             if (typeof MutationObserver !== "undefined") {
@@ -1157,7 +1008,7 @@ final class AgentLoop: @unchecked Sendable {
                 if (observation.focusTarget && !document.contains(observation.focusTarget)) {
                   observation.focusState = "unknown";
                   observation.focusTarget = null;
-                  observation.focusAt = performance.now();
+                  observation.focusAt = Date.now();
                 }
               }).observe(document, { childList: true, subtree: true });
             }
@@ -1177,7 +1028,7 @@ final class AgentLoop: @unchecked Sendable {
           const observation = window.__agentBrowserObservation || {};
           let text = "press " + (observation.press || "none");
           const state = observation.focusState || "unknown";
-          const age = observation.focusAt ? Math.max(0, performance.now() - observation.focusAt) : 0;
+          const age = observation.focusAt ? Math.max(0, Date.now() - observation.focusAt) : 0;
           text += ", focus " + state + " " + (observation.focusName || "none");
           text += " age " + Math.round(age) + " ms";
           if (state === "unknown") text += " confidence=low";
@@ -1247,10 +1098,6 @@ final class AgentLoop: @unchecked Sendable {
         }
     }
 
-    private func gridDescription(_ grid: GridDescriptor) -> String {
-        "A-\(CellAddress.columnLabel(grid.columns - 1)) by 1-\(grid.rows), viewport origin=(\(Int(grid.origin.minX)),\(Int(grid.origin.minY))) size=(\(Int(grid.origin.width)),\(Int(grid.origin.height)))"
-    }
-
     private func browserScopeAllowsCurrentURL() -> Bool {
         let url = engine.url
         guard let scope = conversation.current.navigationScope else { return true }
@@ -1282,19 +1129,6 @@ final class AgentLoop: @unchecked Sendable {
             return "The task reached its \(settings.maxTaskSeconds)-second time budget."
         }
         return nil
-    }
-
-    private func parseRegion(_ text: String?) -> CGRect? {
-        guard let text = text?.trimmingCharacters(in: .whitespaces), !text.isEmpty else { return nil }
-        let grid = captureService.grid
-        let parts = text.split(separator: ":", maxSplits: 1).map(String.init)
-        if parts.count == 1 {
-            return grid.cellRect(label: parts[0])
-        }
-        guard let start = grid.cellRect(label: parts[0]),
-              let end = grid.cellRect(label: parts[1])
-        else { return nil }
-        return start.union(end)
     }
 
     // MARK: - Messages and state
@@ -1446,11 +1280,6 @@ final class AgentLoop: @unchecked Sendable {
     private func summary(of call: ToolCall) -> String {
         let arguments = call.function.arguments.mapValues { $0.anyValue }
         switch call.function.name {
-        case "act":
-            let note = arguments["note"] as? String ?? ""
-            return "act \(ActionParser.summary(arguments: arguments)) — \(note.prefix(80))"
-        case "capture":
-            return "capture \(arguments["region"] ?? "")"
         case "mobile_use":
             let action = arguments["action"] as? String ?? "?"
             return "mobile_use \(action)"

@@ -33,6 +33,10 @@ enum AgentAction: Sendable, Equatable {
     case longPress(PointerTarget, seconds: Double)
     case move(PointerTarget)
     case drag(from: PointerTarget, to: PointerTarget)
+    /// A touchscreen swipe. It drags first; when the drag did not scroll the
+    /// document, the same gesture turns the wheel so a page taller than the
+    /// viewport can still be reached.
+    case swipe(from: PointerTarget, to: PointerTarget)
     case scroll(PointerTarget, dx: Double, dy: Double)
     case key(String, modifiers: [String])
     case type(String)
@@ -102,274 +106,6 @@ struct ActionBatchRecord: Codable, Sendable, Equatable {
     var recoveryReason: String?
 }
 
-enum ActionParser {
-    /// Why a batch was rejected, in the terms the model used. `parse` reads the
-    /// batch out of `actions`; a call that answers with the fields of one action
-    /// at the top level, or with an `actions` array this reader cannot use, gets
-    /// nothing back, and repeating it cannot tell it what to change.
-    static func rejection(arguments: [String: Any]) -> String {
-        let stray = arguments.keys.sorted().filter { $0 != "actions" && $0 != "note" }
-        if arguments["actions"] != nil, stray.isEmpty {
-            return "the actions array held no action this reader accepts"
-        }
-        if stray.isEmpty {
-            return "the call carried no arguments"
-        }
-        return "the call put \(stray.joined(separator: ", ")) at the top level instead of inside an actions array"
-    }
-
-    static func parse(arguments: [String: Any]) -> [AgentAction] {
-        guard let raw = arguments["actions"] else { return [] }
-        if let objects = raw as? [[String: Any]] {
-            return objects.compactMap { parseOne($0) }
-        }
-        if let object = raw as? [String: Any] {
-            return [parseOne(object)].compactMap { $0 }
-        }
-        // Small models sometimes flatten the schema to a string sequence:
-        // ["click", "B3", "type", "Ada"]. Accept it rather than discarding
-        // an otherwise unambiguous batch.
-        if let values = raw as? [Any] {
-            return parseCompact(values)
-        }
-        if let text = raw as? String {
-            let parts = text.split(whereSeparator: { $0 == "," || $0.isWhitespace })
-            return parseCompact(parts.map(String.init))
-        }
-        return []
-    }
-
-    /// Object-form actions are strict: one malformed member rejects the batch
-    /// instead of letting the remaining members execute out of sequence.
-    static func partialRejection(arguments: [String: Any], parsedCount: Int) -> String? {
-        guard let objects = arguments["actions"] as? [[String: Any]],
-              parsedCount != objects.count
-        else { return nil }
-        let invalid = objects.count - parsedCount
-        return "the actions array contained \(invalid) invalid \(invalid == 1 ? "entry" : "entries"); the batch was rejected before any action ran"
-    }
-
-    private static func parseCompact(_ values: [Any]) -> [AgentAction] {
-        var actions: [AgentAction] = []
-        var index = 0
-        while index < values.count {
-            guard let rawType = values[index] as? String else {
-                index += 1
-                continue
-            }
-            let type = rawType.lowercased()
-            switch type {
-            case "click", "move", "scroll":
-                let following = index + 1 < values.count ? cellName(values[index + 1]) : nil
-                let target: PointerTarget
-                if let following, CellAddress(label: following) != nil {
-                    target = .cell(CellTarget(cell: following, at: nil))
-                    index += 2
-                } else {
-                    target = .here
-                    index += 1
-                }
-                switch type {
-                case "click": actions.append(.click(target, button: "main"))
-                case "move": actions.append(.move(target))
-                default: actions.append(.scroll(target, dx: 0, dy: 0))
-                }
-            case "type":
-                guard index + 1 < values.count,
-                      let text = values[index + 1] as? String
-                else { index += 1; continue }
-                actions.append(.type(text))
-                index += 2
-            case "key":
-                guard index + 1 < values.count,
-                      let key = values[index + 1] as? String
-                else { index += 1; continue }
-                actions.append(.key(key, modifiers: []))
-                index += 2
-            case "wait":
-                let rawMilliseconds = index + 1 < values.count ? values[index + 1] : nil
-                let milliseconds = Int(number(rawMilliseconds) ?? 250)
-                actions.append(.wait(.milliseconds(max(0, min(milliseconds, 30_000)))))
-                index += 2
-            case "drag":
-                guard index + 2 < values.count,
-                      let from = cellName(values[index + 1]),
-                      let to = cellName(values[index + 2]),
-                      CellAddress(label: from) != nil,
-                      CellAddress(label: to) != nil
-                else { index += 1; continue }
-                actions.append(.drag(
-                    from: .cell(CellTarget(cell: from, at: nil)),
-                    to: .cell(CellTarget(cell: to, at: nil))
-                ))
-                index += 3
-            default:
-                index += 1
-            }
-        }
-        return actions
-    }
-
-    /// A short label for the debug history, tolerant of both the object and
-    /// the compact action shapes.
-    static func summary(arguments: [String: Any]) -> String {
-        let raw = arguments["actions"]
-        if let objects = raw as? [[String: Any]] {
-            return objects.map { $0["type"] as? String ?? "?" }.joined(separator: ", ")
-        }
-        if let values = raw as? [Any] {
-            let known: Set<String> = ["click", "move", "drag", "scroll", "key", "type", "wait"]
-            return values.compactMap { ($0 as? String)?.lowercased() }
-                .filter { known.contains($0) }
-                .joined(separator: ", ")
-        }
-        return "?"
-    }
-
-    /// The action name. Small models sometimes put it under `key` (as in
-    /// `{"key":"type","text":"Ada"}`) or omit it and leave only the fields
-    /// that identify the action. Infer the action from those fields.
-    private static func inferredType(_ object: [String: Any]) -> String {
-        if let type = object["type"] as? String {
-            let known: Set<String> = ["click", "move", "drag", "scroll", "key", "type", "wait"]
-            return known.contains(type.lowercased()) ? type.lowercased() : ""
-        }
-        if object["text"] != nil { return "type" }
-        if object["from"] != nil, object["to"] != nil { return "drag" }
-        if object["cells"] != nil { return "move" }
-        if object["dx"] != nil || object["dy"] != nil { return "scroll" }
-        if object["cell"] != nil { return "click" }
-        if object["key"] != nil {
-            // `key` is the action name when it names a known action; otherwise
-            // it is the key to press.
-            let key = (object["key"] as? String ?? "").lowercased()
-            let known: Set<String> = ["click", "move", "drag", "scroll", "key", "type", "wait"]
-            return known.contains(key) ? key : "key"
-        }
-        if object["until"] != nil || object["ms"] != nil || object["max_ms"] != nil {
-            return "wait"
-        }
-        return ""
-    }
-
-    private static func cellName(_ value: Any) -> String? {
-        if let string = value as? String { return string }
-        if let object = value as? [String: Any] { return object["cell"] as? String }
-        return nil
-    }
-
-    static func parseOne(_ object: [String: Any]) -> AgentAction? {
-        let type = inferredType(object)
-        switch type {
-        case "click":
-            guard let target = target(object) else { return nil }
-            let button = (object["button"] as? String ?? "main").lowercased()
-            guard button == "main" || button == "secondary" else { return nil }
-            return .click(target, button: button)
-        case "move":
-            guard let target = target(object, offsetAllowed: true) else { return nil }
-            return .move(target)
-        case "drag":
-            // A drag names the offset it covers, counting cells from where the
-            // pointer is; from and to also work for a drag between two cells.
-            if let cells = object["cells"] as? [String: Any] {
-                return .drag(
-                    from: .here,
-                    to: .cells(
-                        x: Int(number(cells["x"]) ?? 0),
-                        y: Int(number(cells["y"]) ?? 0)
-                    )
-                )
-            }
-            guard let from = object["from"] as? [String: Any],
-                  let to = object["to"] as? [String: Any],
-                  let fromTarget = target(from),
-                  let toTarget = target(to)
-            else { return nil }
-            return .drag(from: fromTarget, to: toTarget)
-        case "scroll":
-            guard let target = target(object) else { return nil }
-            return .scroll(
-                target,
-                dx: number(object["dx"]) ?? 0,
-                dy: number(object["dy"]) ?? 0
-            )
-        case "key":
-            guard let key = object["key"] as? String else { return nil }
-            let modifiers = (object["modifiers"] as? [String]) ?? []
-            let supportedModifiers: Set<String> = [
-                "alt", "option", "control", "ctrl", "meta", "command", "cmd", "shift",
-            ]
-            guard modifiers.allSatisfy({ supportedModifiers.contains($0.lowercased()) }) else {
-                return nil
-            }
-            return .key(key, modifiers: modifiers)
-        case "type":
-            guard let text = object["text"] as? String else { return nil }
-            return .type(text)
-        case "wait":
-            if let until = object["until"] as? String, until.lowercased() == "change" {
-                let maxMs = Int(number(object["max_ms"]) ?? 5_000)
-                return .wait(.change(maxMilliseconds: max(100, min(maxMs, 30_000))))
-            }
-            let ms = Int(number(object["ms"]) ?? number(object["duration_ms"]) ?? 250)
-            return .wait(.milliseconds(max(0, min(ms, 30_000))))
-        default:
-            return nil
-        }
-    }
-
-    /// A cell names the target; no cell means the pointer's current position,
-    /// which is how a batch clicks where an earlier action moved it. Only a
-    /// move may name an offset, because that is the action that defines it.
-    private static func target(_ object: [String: Any], offsetAllowed: Bool = false) -> PointerTarget? {
-        if let cell = object["cell"] as? String {
-            guard CellAddress(label: cell) != nil else { return nil }
-            return .cell(CellTarget(cell: cell, at: point(object["at"])))
-        }
-        if offsetAllowed {
-            if let cells = object["cells"] as? [String: Any] {
-                return .cells(
-                    x: Int(number(cells["x"]) ?? 0),
-                    y: Int(number(cells["y"]) ?? 0)
-                )
-            }
-            if let cells = object["cells"] as? [Any], cells.count >= 2 {
-                return .cells(
-                    x: Int(number(cells[0]) ?? 0),
-                    y: Int(number(cells[1]) ?? 0)
-                )
-            }
-            let dx = number(object["dx"])
-            let dy = number(object["dy"])
-            if dx != nil || dy != nil {
-                return .offset(CGSize(width: dx ?? 0, height: dy ?? 0))
-            }
-        }
-        return .here
-    }
-
-    private static func point(_ value: Any?) -> CGPoint? {
-        if let array = value as? [NSNumber], array.count >= 2 {
-            return CGPoint(x: array[0].doubleValue, y: array[1].doubleValue)
-        }
-        if let object = value as? [String: Any] {
-            let x = number(object["x"]) ?? 0.5
-            let y = number(object["y"]) ?? 0.5
-            return CGPoint(x: x, y: y)
-        }
-        return nil
-    }
-
-    private static func number(_ value: Any?) -> Double? {
-        if let number = value as? NSNumber { return number.doubleValue }
-        if let value = value as? Double { return value }
-        if let value = value as? Int { return Double(value) }
-        if let value = value as? String { return Double(value) }
-        return nil
-    }
-}
-
 enum ActionPlayer {
     /// Delivers one non-wait action. Waits are async browser operations and are
     /// applied by `AgentLoop` so every wait receives the same settle/change
@@ -422,6 +158,24 @@ enum ActionPlayer {
                 return rejected(result, "a cell lies outside the active grid")
             }
             result = delivered(result, drag(from: start, to: end, engine: engine))
+            if result.status == .delivered {
+                pointer.move(to: end, within: grid.origin)
+            }
+        case .swipe(let from, let to):
+            guard let start = resolve(from, grid: grid, pointer: pointer),
+                  let end = resolve(to, grid: grid, pointer: pointer)
+            else {
+                return rejected(result, "the point lies outside the active viewport")
+            }
+            let scrollBefore = scrollOffset(engine: engine)
+            result = delivered(result, drag(from: start, to: end, engine: engine))
+            let scrollAfter = scrollOffset(engine: engine)
+            if result.status == .delivered, scrollAfter == scrollBefore, end.y != start.y {
+                result = delivered(
+                    result,
+                    scroll(point: start, dx: 0, dy: end.y - start.y, engine: engine)
+                )
+            }
             if result.status == .delivered {
                 pointer.move(to: end, within: grid.origin)
             }
@@ -497,6 +251,8 @@ enum ActionPlayer {
             return "move \(name(of: target))"
         case .drag(let from, let to):
             return "drag \(name(of: from)) to \(name(of: to))"
+        case .swipe(let from, let to):
+            return "swipe \(name(of: from)) to \(name(of: to))"
         case .scroll(let target, let dx, let dy):
             return "scroll \(name(of: target)) by (\(Int(dx.rounded())), \(Int(dy.rounded())))"
         case .key(let key, let modifiers):
@@ -519,7 +275,7 @@ enum ActionPlayer {
             return .reversible
         case .wait:
             return .readOnly
-        case .click, .longPress, .drag, .key, .type, .browserBack:
+        case .click, .longPress, .drag, .swipe, .key, .type, .browserBack:
             return .stateChanging
         }
     }
@@ -670,6 +426,16 @@ enum ActionPlayer {
         ]
         ok = engine.send(JSON.string(event)) && ok
         return ok
+    }
+
+    private static func scrollOffset(engine: EngineBridge) -> Double {
+        if let value = engine.evaluate("window.scrollY") as? NSNumber {
+            return value.doubleValue
+        }
+        if let value = engine.evaluate("window.scrollY") as? Double {
+            return value
+        }
+        return 0
     }
 
     private static func sendPointer(

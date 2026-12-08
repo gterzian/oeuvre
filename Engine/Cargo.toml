@@ -12,15 +12,15 @@ path = "src/lib.rs"
 # The engine crates come from the formal-web revision in formal-web.pin through
 # the URL below, so a build needs no local checkout. Keep the rev and the pin
 # in step: scripts/setup.sh fails when they disagree.
-automation = { git = "https://github.com/gterzian/formal-web", rev = "468564cc3ee0192755bb19359a596137da332e8e" }
+automation = { git = "https://github.com/gterzian/formal-web", rev = "c806589434c0cd393e015167e353d42e956748a3" }
 env_logger = "0.11"
-ipc_messages = { git = "https://github.com/gterzian/formal-web", rev = "468564cc3ee0192755bb19359a596137da332e8e" }
+ipc_messages = { git = "https://github.com/gterzian/formal-web", rev = "c806589434c0cd393e015167e353d42e956748a3" }
 keyboard-types = "0.8"
 libc = "0.2"
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-webview = { git = "https://github.com/gterzian/formal-web", rev = "468564cc3ee0192755bb19359a596137da332e8e" }
+webview = { git = "https://github.com/gterzian/formal-web", rev = "c806589434c0cd393e015167e353d42e956748a3" }
 
 [profile.release]
 debug = 1

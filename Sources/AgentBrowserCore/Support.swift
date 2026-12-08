@@ -64,10 +64,6 @@ enum AppPaths {
 struct AgentSettings: Codable, Sendable {
     var adapterID: String? = nil
     var modelDirectory: String? = nil
-    /// The action vocabulary a task runs under: `desktop` is the harness's
-    /// grid-and-pointer contract, `mobile` is the `mobile_use` contract the
-    /// OpenMobile-2 snapshot was trained on.
-    var agentProtocol: AgentProtocol = .desktop
     /// The generation ceiling of one turn, thinking block included. Optional so
     /// a settings file written before the field existed still loads; absent
     /// means `ModelRuntime.Configuration.defaultMaxTokens`.
@@ -115,7 +111,7 @@ struct AgentSettings: Codable, Sendable {
     static let defaults = AgentSettings()
 
     private enum CodingKeys: String, CodingKey {
-        case adapterID, modelDirectory, agentProtocol, maxTokens, recentCaptures, thinkingEnabled
+        case adapterID, modelDirectory, maxTokens, recentCaptures, thinkingEnabled
         case maxPromptTokens
         case maxTaskTurns, maxTaskActions, maxActionsPerBatch, maxTaskSeconds
         case maxRepeatedStates, cellSizePoints, keepLowScoreCapturesDays
@@ -129,8 +125,6 @@ struct AgentSettings: Codable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         adapterID = try container.decodeIfPresent(String.self, forKey: .adapterID)
         modelDirectory = try container.decodeIfPresent(String.self, forKey: .modelDirectory)
-        agentProtocol =
-            try container.decodeIfPresent(AgentProtocol.self, forKey: .agentProtocol) ?? .desktop
         maxTokens = try container.decodeIfPresent(Int.self, forKey: .maxTokens)
         recentCaptures = try container.decodeIfPresent(Int.self, forKey: .recentCaptures) ?? 1
         thinkingEnabled =

@@ -142,7 +142,9 @@ function evaluate(check) {
           continue;
         }
         if (message.role !== "assistant") continue;
-        const act = (message.toolCalls ?? []).find((call) => call.name === "act");
+        const act = (message.toolCalls ?? []).find(
+          (call) => call.name === "act" || call.name === "mobile_use"
+        );
         if (!act) continue;
         acts += 1;
         let argumentsJSON = {};
@@ -150,6 +152,18 @@ function evaluate(check) {
           argumentsJSON = JSON.parse(act.argumentsJSON ?? "{}");
         } catch {
           argumentsJSON = {};
+        }
+        if (act.name === "mobile_use") {
+          // A mobile run has no cell names and closes with terminate, so the
+          // page's own labels are the only language a thought can be checked
+          // against; the environment's test.json may carry them.
+          const language = `${message.content ?? ""} ${message.thinking ?? ""}`.toLowerCase();
+          const labels = test.labels ?? [];
+          if (labels.length > 0 && !labels.some((label) => language.includes(String(label).toLowerCase()))) {
+            failures.push(`step ${message.step}: language does not name a visible control`);
+          }
+          previousResult = "";
+          continue;
         }
         const language = `${message.thinking ?? ""} ${argumentsJSON.note ?? ""}`.toLowerCase();
         for (const action of argumentsJSON.actions ?? []) {
@@ -194,7 +208,9 @@ function reviewSteps(record, conversation) {
   const steps = [];
   for (const message of messages) {
     if (message.role !== "assistant") continue;
-    const act = (message.toolCalls ?? []).find((call) => call.name === "act");
+    const act = (message.toolCalls ?? []).find(
+      (call) => call.name === "act" || call.name === "mobile_use"
+    );
     if (!act) continue;
     let argumentsJSON = {};
     try {
@@ -202,11 +218,29 @@ function reviewSteps(record, conversation) {
     } catch {
       argumentsJSON = {};
     }
+    const mobile = act.name === "mobile_use";
     const result = resultsByStep.get(message.step) ?? "";
-    const actions = argumentsJSON.actions ?? [];
+    const actions = mobile
+      ? [{ type: argumentsJSON.action, ...argumentsJSON }]
+      : argumentsJSON.actions ?? [];
     const judged = [];
     for (const action of actions) {
-      if (action.type === "type" || action.type === "key") {
+      if (mobile && action.type === "click") {
+        const press = result.match(/press ([^\n,]+)/i)?.[1]?.trim() ?? "";
+        const failed =
+          /press none/i.test(result) || press === "" || /^(body|html|section)$/i.test(press);
+        judged.push({
+          landed: !failed,
+          reason: failed
+            ? `press ${press || "none"} did not reach a control`
+            : `press ${press}`,
+        });
+      } else if (mobile) {
+        // A swipe is a scroll gesture, a wait has no target, and answer,
+        // terminate and system_button end or answer the task; none of them
+        // presses a control, so none of them can have missed one.
+        judged.push({ landed: true, reason: `${action.type} has no press to judge` });
+      } else if (action.type === "type" || action.type === "key") {
         // The observation line reads `press <target>, focus <state> <name>
         // age <n> ms confidence=<level>`; keys that reached no field show a
         // `none` focus, and a batch whose focus changed while it typed is
@@ -237,7 +271,15 @@ function reviewSteps(record, conversation) {
     const landed = judged.length === 0 ? true : judged.every((item) => item.landed);
     steps.push({
       step: message.step,
-      actions: actions.map((action) => action.type + (action.cell ? ` ${action.cell}` : "")),
+      actions: actions.map((action) => {
+        if (mobile) {
+          const coordinate = Array.isArray(action.coordinate)
+            ? ` ${action.coordinate.join(",")}`
+            : "";
+          return `${action.type}${coordinate}`;
+        }
+        return action.type + (action.cell ? ` ${action.cell}` : "");
+      }),
       landed,
       train: landed,
       reason: judged.length

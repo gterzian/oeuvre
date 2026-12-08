@@ -1,0 +1,60 @@
+# Curriculum
+
+The seeded pages, the scripted oracle and the proposer that make the training
+set without hand-building every app.
+
+- `pages.mjs` renders a spec into `index.html`, `test.json` and
+  `curriculum.json`. A page carries its goal in code: it writes
+  `goal_reached` only when the goal state is actually reached, so `verify`
+  scores the page's own log. `window.__curriculumState()` exposes each
+  control's role, label, value, checked state and `getBoundingClientRect()`
+  for the oracle and the proposer.
+- `generate.mjs` writes a deterministic slice of pages under
+  `<data dir>/environments/`. `--split train` uses the form, choice and scroll
+  families with the card and stack layouts; `--split heldout` uses the dialog
+  and login families with the split and wide layouts. The two sets share no
+  family or layout, so an adapter cannot be scored only on what it trained on.
+- `oracle.mjs` reads `curriculum.json`, measures each control through the
+  page, and drives it with `mobile_use` calls through `Agent.act`. Its thought
+  text names the control's visible label and where it is drawn, never its id
+  or coordinates. The app's `getBoundingClientRect` implementation provides
+  the rect; the 1280 by 720 app viewport maps proportionally into the 999
+  point screen.
+- `propose.mjs` counts only model runs (teacher and oracle runs are excluded),
+  samples pages whose solve rate is near the middle of the band, and writes a
+  mutation: `distractor` adds a control that does not advance the goal,
+  `outcome-only` restates the task without naming the controls, and
+  `below-fold` moves the form under a tall notice. A page that is always or
+  never solved keeps a small exploratory share.
+
+## Run a round
+
+```bash
+export AGENT_BROWSER_DATA_DIR=$PWD/.data/curriculum
+node scripts/curriculum/generate.mjs --seed 101 --count 4 --split train
+node scripts/curriculum/generate.mjs --seed 303 --count 2 --split heldout
+for name in $(ls .data/curriculum/environments); do
+  node scripts/curriculum/oracle.mjs "$name"
+done
+# Run the model on the same pages with the agent-browser-test skill, then:
+node scripts/curriculum/propose.mjs --round 1 --count 2
+```
+
+The oracle run is a teacher run: it records a real conversation, a bound
+identity, a verifier report, a step review and a rating, so it enters the
+trainer without a hand-written trajectory. Its `Thought:` text is the target
+the mobile prompt asks for, and every action is a real `mobile_use` call. A
+held-out environment is the exception: its identity is `split: test` with
+`trainingAllowed: false`, and the oracle does not rate it, so a run on the
+guard set is evidence and never a demonstration.
+
+The proposer reads `<data dir>/curriculum/proposals.json` for its history; it
+never rewrites a page that already exists.
+
+## Scrolling
+
+A page taller than the viewport is reached with `mobile_use swipe`. The
+harness delivers the drag first; when the document's scroll offset did not
+move, it turns the same gesture into a wheel event, because formal-web's
+pointer path does not scroll a document by itself. The result line still names
+one swipe.
