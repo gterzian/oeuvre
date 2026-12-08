@@ -157,6 +157,7 @@ export async function buildRunIdentity(runMeta, overrides = {}) {
   const curriculum = await readJSON(join(environmentDir(runMeta.name), "curriculum.json"));
   const review = await readJSON(join(environmentDir(runMeta.name), "review.json"));
   const reviewClear = review?.verdict === "clear";
+  const critiqueDemo = record.critiqueDemo === true;
   const heldout = curriculum?.split === "heldout";
   const evaluation = overrides.evaluation
     ?? (heldout || process.env.AGENT_BROWSER_EVALUATION === "1");
@@ -166,7 +167,7 @@ export async function buildRunIdentity(runMeta, overrides = {}) {
   // A generated page is training data only after a page review says it is
   // clear. A hand-written page with a review file follows the same rule.
   if ((curriculum && !reviewClear) || (review && !reviewClear)) {
-    trainingAllowed = false;
+    trainingAllowed = critiqueDemo;
   }
   let cohortID = overrides.cohortID
     ?? process.env.AGENT_BROWSER_EVALUATION_COHORT

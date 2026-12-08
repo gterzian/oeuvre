@@ -328,17 +328,13 @@ if (record.status === "reviewed") {
     record,
   };
   await writeJSON(join(runMeta.runDir, "verify.json"), report);
-  await writeJSON(join(runMeta.runDir, "step-reviews.json"), {
-    schemaVersion: 1,
-    reviewVersion: 1,
-    reviewedAt: new Date().toISOString(),
-    runID: record.runID ?? conversation?.id ?? null,
-    identityHash: identity?.identityHash ?? null,
-    task: record.task ?? "",
-    adapter: record.adapter ?? "base",
-    steps: [],
-    summary: { reviewed: 0, landed: 0, retry: 0 },
-  });
+  // A scripted critique demonstration is a real target; a model review that
+  // merely attempted the task is not. Both keep the mechanical review so the
+  // trainer can read the critique turn when the run is a demonstration.
+  await writeJSON(
+    join(runMeta.runDir, "step-reviews.json"),
+    reviewSteps(record, conversation)
+  );
   process.stdout.write(`verify ${name}: REVIEW\n${record.finalReply ?? ""}\nrun: ${runMeta.runDir}\n`);
   await setCurrentRun({ ...runMeta, verifiedAt: new Date().toISOString(), verdict: "review" });
   process.exit(0);

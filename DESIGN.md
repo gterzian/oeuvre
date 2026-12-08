@@ -102,22 +102,32 @@ task, or a form below the fold. Always-solved and never-solved pages keep a
 small exploratory share. Teacher and oracle runs are excluded from the rate,
 so the proposer measures the policy rather than its own demonstrations.
 
+`critique.mjs` records a scripted critique demonstration on an unclear page.
+The teacher run uses review mode and submits a `mobile_use` critique; the
+environment's `review.json` becomes `revise`. Those runs are critique training
+examples, never completion examples.
+
 ## Training
+
+The policy has two targets. On a `clear` page it must complete the task. On a
+`revise` page it must call `mobile_use action=critique` with concrete feedback
+instead of guessing. Completion examples come only from clear pages; critique
+examples come from revise pages. The same adapter learns both, and evaluation
+counts both completion and critique, plus false critiques on clear pages.
 
 The trainer freezes a session's examples before it starts. One example is one
 assistant turn; the window is prefilled as context and the loss covers only
 that turn. A session hashes its dataset, records the seed, optimizer and step
-shape, and resumes from a checkpoint only when those match.
+shape, and resumes from a checkpoint only when they match.
 
 The base snapshot is read only. A LoRA adapter is a few megabytes beside the
 trajectories. `trainingBatchSize` remains 1 until real gradient accumulation
 lands. The model runtime is the only target that imports MLX.
 
-A session can be fed by teacher/oracle runs and by model runs the operator
-rates at 50 or more. Promotion comes only from isolated test runs: a candidate
-must beat the active adapter over the configured number of paired runs, on the
-suite's held-out tasks and on hand-written pages the generator never produced.
-The held-out families are the narrowing guard.
+Promotion comes only from isolated test runs: a candidate must beat the active
+adapter over the configured number of paired runs, on held-out tasks and on
+hand-written pages the generator never produced. The held-out families are
+the narrowing guard.
 
 ## Evaluation
 

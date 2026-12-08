@@ -26,6 +26,10 @@ set without hand-building every app.
   and prints `REVISE` with the feedback. A page is training-eligible only after
   a review records `clear`; a `revise` is a request to the coding agent that
   wrote the page, not a failed task.
+- `critique.mjs` records a scripted critique demonstration on an unclear page.
+  It starts a teacher run in review mode and submits a `mobile_use` critique,
+  so the run ends `reviewed` and its target is the critique turn. The page's
+  `review.json` becomes `revise`.
 - `propose.mjs` counts only model runs (teacher and oracle runs are excluded),
   samples pages whose solve rate is near the middle of the band, and writes a
   mutation: `distractor` adds a control that does not advance the goal,
@@ -43,10 +47,13 @@ for name in $(ls .data/curriculum/environments); do
   node scripts/curriculum/review.mjs "$name"
 done
 # Revise every page whose review printed REVISE, then review it again.
-# Once every train page is CLEAR, record the demonstrations:
-for name in $(ls .data/curriculum/environments); do
+# Once every clear train page is measured, record completion demonstrations:
+for name in <clear-mid-band-pages>; do
   node scripts/curriculum/oracle.mjs "$name"
 done
+# Record critique demonstrations on the unclear pages:
+node scripts/curriculum/critique.mjs design-review \
+  --review "..." --thinking "..."
 # Run the model on the same pages with the agent-browser-test skill, then:
 node scripts/curriculum/propose.mjs --round 1 --count 2
 ```
