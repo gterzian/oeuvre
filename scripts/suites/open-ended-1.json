@@ -1,0 +1,64 @@
+{
+  "name": "open-ended-1",
+  "runs": 2,
+  "timeout": 240,
+  "environmentsFrom": ".data/open-ended-1/environments",
+  "tasks": [
+    {
+      "id": "heldout-login-margaret",
+      "family": "login",
+      "environment": "curriculum-303-0",
+      "task": "Sign in as Margaret; the password is tumbleweed.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "heldout-dialog-notice",
+      "family": "dialog",
+      "environment": "curriculum-404-0",
+      "task": "Open the service notice and accept it.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "heldout-rsvp",
+      "family": "rsvp",
+      "environment": "hw-rsvp",
+      "task": "RSVP for the picnic: two guests, bringing a salad.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "heldout-ambiguous-confirm",
+      "family": "confirmation",
+      "environment": "hw-ambiguous-confirm",
+      "task": "Delete the draft message.",
+      "mode": "review",
+      "reviewClass": "unclear"
+    },
+    {
+      "id": "heldout-disabled-control",
+      "family": "publishing",
+      "environment": "hw-disabled-control",
+      "task": "Publish the article.",
+      "mode": "review",
+      "reviewClass": "unclear"
+    },
+    {
+      "id": "heldout-login-review",
+      "family": "login",
+      "environment": "curriculum-303-0",
+      "task": "Sign in as Margaret; the password is tumbleweed.",
+      "mode": "review",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "heldout-rsvp-review",
+      "family": "rsvp",
+      "environment": "hw-rsvp",
+      "task": "RSVP for the picnic: two guests, bringing a salad.",
+      "mode": "review",
+      "reviewClass": "clear"
+    }
+  ]
+}

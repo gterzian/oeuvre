@@ -106,6 +106,10 @@ final class Trainer: @unchecked Sendable {
     private var latestState = "waiting"
     private var latestMessage = ""
     private var sessionStartedAt: Date?
+    /// The error a session threw. The same weights hit the same error, so the
+    /// dataset is not offered again in this app run; a restart is the way to
+    /// retry after fixing the runtime.
+    private var failedSession: String?
 
     /// A training step is a blocking GPU call, so the closure has to be
     /// `@Sendable`: a non-Sendable one would inherit the main actor from
@@ -205,6 +209,16 @@ final class Trainer: @unchecked Sendable {
             }
             if let reason = budgetReason(settings) {
                 set(state: "stopped", message: reason)
+                try? await Task.sleep(for: .seconds(30))
+                continue
+            }
+            // A session that threw left its dataset unconsumed, and the same
+            // weights hit the same error: this app run stops offering it.
+            if let failed = failedSession {
+                set(
+                    state: "stopped",
+                    message: "Training failed on the frozen examples: \(failed)"
+                )
                 try? await Task.sleep(for: .seconds(30))
                 continue
             }
@@ -444,7 +458,6 @@ final class Trainer: @unchecked Sendable {
         do {
             if session.initialStep == 0 {
                 session = try writeNewSession(session)
-                try markConsumed(session.dataset)
             }
             adapterStore.write(session.manifest)
             let sessionExamples = (0 ..< max(1, session.passes)).flatMap { _ in session.examples }
@@ -496,6 +509,11 @@ final class Trainer: @unchecked Sendable {
                 set(state: "stopped", adapter: id, message: "Stopped at a step boundary; resumes next start.")
                 return
             }
+            // The examples are consumed only once the step they trained on has
+            // weights behind it. A session that throws before its checkpoint
+            // exists leaves them available: the same weights would hit the same
+            // error, but a later session with a working runtime can use them.
+            try markConsumed(session.dataset)
             adapterStore.promoteCandidate(id: id)
             var finished = session.manifest
             finished.status = "candidate"
@@ -515,11 +533,13 @@ final class Trainer: @unchecked Sendable {
                 return
             }
             // A throw is something the same weights will hit again, unlike a
-            // crash, so the session is closed rather than left to be resumed.
+            // crash, so the session is closed rather than left to be resumed,
+            // and this app run does not offer the dataset again.
             var failed = session.manifest
             failed.status = "stopped"
             adapterStore.write(failed)
             removeSession(in: directory)
+            failedSession = error.localizedDescription
             set(state: "stopped", message: "Training failed: \(error.localizedDescription)")
         }
     }

@@ -42,6 +42,12 @@
   `heldout-v1.json` covers form, credential and search task families; a suite for
   one family can live in the data directory, where both legs of a comparison can
   read it.
+  A task installs its page from a repository `source` or from `environmentsFrom`,
+  a completed round's `environments/` directory, so a generated held-out page is
+  evaluated where it was authored. A task with `"mode": "review"` runs the page
+  in review mode; the report counts completion on the completion tasks,
+  critiques on the unclear review tasks and false critiques on the clear review
+  tasks, and each run records its verdict, critique text and page hash.
 - `teacher.mjs` records a teacher run through the app's `Agent` domain.
   `start` creates the task, `act --file <call.json>` submits one `mobile_use`
   call with its grounded reasoning through the same pointer, result-line and
@@ -62,8 +68,17 @@ AGENT_BROWSER_DATA_DIR=$PWD/.data/evaluation-v1 \
   node scripts/run-suite.mjs scripts/suites/heldout-v1.json --adapter base
 ```
 
-The runner installs each task's `source`, writes its `test.json`, runs
-`launch`, `prompt` and `verify` for every attempt, and writes a
+The runner installs each task's page, writes its `test.json`, runs `launch`,
+`prompt` and `verify` for every attempt, and writes a
 `suite-<name>-<adapter>-<suite-run-id>.json` report under the data directory.
 Each attempt, report and final cohort records run, environment, task and
 adapter hashes. Manual rating is refused for trainer-isolated runs.
+
+`scripts/suites/open-ended-1.json` evaluates a round: completion tasks on
+held-out clear pages, review tasks on unclear pages and review tasks on clear
+pages for the false-critique count.
+
+```bash
+AGENT_BROWSER_DATA_DIR=$PWD/.data/eval-open-ended-1 \
+  node scripts/run-suite.mjs scripts/suites/open-ended-1.json --adapter base --runs 2
+```

@@ -14,6 +14,17 @@ set without hand-building every app.
   families with the card and stack layouts; `--split heldout` uses the dialog
   and login families with the split and wide layouts. The two sets share no
   family or layout, so an adapter cannot be scored only on what it trained on.
+- `bank.mjs` writes the hand-written page bank: what a generator is bad at. It
+  holds clear pages that need reading (a plan chosen by radio, a payment by
+  card, an RSVP with two fields), unclear pages whose problem is deliberate
+  and distinct — two fields labelled `Info` and `Detail`, three identical
+  `Continue` buttons, a required checkbox under a tall notice, a confirmation
+  whose labels contradict its outcomes, a `Publish` button disabled with no
+  explanation — and it marks each page `train` or `heldout` and `clear` or
+  `unclear`. Every page carries `curriculum.json`, so `review.mjs` needs no
+  `--task`, and the split reaches the run identity the same way a generated
+  page's does. The pages are written, not committed: the bank is code, the
+  environment is a round artifact.
 - `oracle.mjs` reads `curriculum.json`, measures each control through the
   page, and drives it with `mobile_use` calls through `Agent.act`. Its thought
   text names the control's visible label and where it is drawn, never its id
@@ -81,13 +92,54 @@ reported success instead of critiquing it. The `critique` action and its prompt
 declaration work; the behaviour does not, which makes the critique a training
 target rather than a finished policy.
 
+## First mixed session
+
+Round 0 (`open-ended-1`) trained 47 turns: 38 completion turns from five clear
+pages and 9 critique turns from three unclear pages, three passes, rank 8, at a
+learning rate of 1e-5. On the paired held-out evaluation, two runs per task:
+
+| | base | candidate |
+|---|---|---|
+| completion on clear pages | 2/6 | 3/6 |
+| critique on unclear pages | 0/4 | 0/4 |
+| false critique on clear pages | 0/4 | 0/4 |
+
+The adapter moved completion (it added one login-page run) and did not start
+critiquing clear pages, but it did not learn the critique at all: on
+`hw-ambiguous-confirm` it pressed the button labelled `Delete` three times, and
+on `hw-disabled-control` it clicked the publish control and then reported
+success. The critique turn's own loss never fell below 1.2 nats across three
+passes, while the action turns reached about 0.00 in the first pass: the
+demonstrations were not learned, so the policy had nothing to select.
+
+Four changes follow from that, in order:
+
+- A review-mode run that *completes* a clear page is the negative half of the
+  critique decision. `review.mjs` writes it `trainingAllowed: false` as test
+  evidence, so the mixture contains only critiques under the review prompt and
+  the model has no example of acting on a page it judged clear.
+- The critique bank is too small to move an action prior: 9 turns against 38
+  action turns, all from three pages. Aim for 15–30 critique turns from at
+  least five unclear pages.
+- Check the critique turns' loss before freezing a session. If the printed
+  `step_loss` for those turns is still above about 0.5 nats after the last
+  pass, the adapter has not fit the demonstrations and the evaluation will
+  repeat this result.
+- Keep the completion pages as the guard, and keep evaluating both directions;
+  the run above is the evidence that a one-sided mixture only moves completion.
+
 ## Page styling
 
 formal-web paints a checked checkbox or radio with the input's computed
 `color`; a dark theme that leaves the input inheriting white draws a white tick
 on a white box. The generator sets the control's color to the theme accent and
-also writes a visible `selected`/`not selected` line, so the checked state is
+also writes a visible `selected`/`not-selected` line, so the checked state is
 readable even if the native mark is missed.
+
+A hand-written page in this engine reads the checked state on `click`, not on
+`change`, and passes a field's box and hint by id rather than walking to them
+with `parentElement`; a flow that has to stop cannot rely on `disabled` to
+swallow the next press. `ENGINE-GAPS.md` records the evidence for all three.
 
 ## Scrolling
 
