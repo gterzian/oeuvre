@@ -112,19 +112,43 @@ success. The critique turn's own loss never fell below 1.2 nats across three
 passes, while the action turns reached about 0.00 in the first pass: the
 demonstrations were not learned, so the policy had nothing to select.
 
-Four changes follow from that, in order:
+The critique was not fit, so it was never available to be selected. The order of
+work that follows:
 
-- A review-mode run that *completes* a clear page is the negative half of the
-  critique decision. `review.mjs` writes it `trainingAllowed: false` as test
-  evidence, so the mixture contains only critiques under the review prompt and
-  the model has no example of acting on a page it judged clear.
-- The critique bank is too small to move an action prior: 9 turns against 38
-  action turns, all from three pages. Aim for 15–30 critique turns from at
-  least five unclear pages.
-- Check the critique turns' loss before freezing a session. If the printed
-  `step_loss` for those turns is still above about 0.5 nats after the last
-  pass, the adapter has not fit the demonstrations and the evaluation will
-  repeat this result.
+- **Fit first, on the frozen dataset.** Copy
+  `adapters/candidate-1796825951/dataset/` into a fresh root (the 47 turns are
+  already consumed in Round 0, so they will not be extracted again), raise the
+  rank to 16 and the learning rate to about 3e-5, and oversample the critique
+  turns about four times. Gate on the critique turn's loss, not on behaviour: a
+  mixture with no negative example cannot demonstrate restraint, only whether
+  the decision can be fit at all.
+- **Split the loss by turn type**, and by decision and text within a critique
+  turn if the turn-type split shows the decision is learned while the prose
+  floor holds the mean up. Prose has an entropy floor, so one number over the
+  whole turn cannot say what was learned.
+- **Two-sided supervision.** A review-mode run that *completes* a clear page is
+  the negative half of the critique decision. `review.mjs` writes it
+  `trainingAllowed: false` as test evidence today, so the mixture contains only
+  critiques under the review prompt.
+- **The protocol change comes before the next demonstration set.** A critique
+  that ends the run teaches a page gate; the intended contract is a report that
+  does not end the task (`DESIGN.md`). Round 0's critique runs end `reviewed`,
+  so they are re-recorded once the action is non-terminal.
+- **The bank is too small to move an action prior**: 9 turns against 38 action
+  turns, all from three pages. Aim for 15–30 critique turns from at least five
+  unclear pages, and add injected-defect ground truth so a critique can be
+  scored against the rubric item the page violates.
+- **Evaluation power.** Four runs per arm separate nothing, and the completion
+  difference above is one task moving from 0 of 2 to 1 of 2. Fix the sample
+  size before the run: more runs per task and more unclear held-out pages.
+- **Retention probes come before the fit sweep.** A policy trained on generated
+  pages can learn their templates, so a fixed set of simple and unfamiliar
+  screens has to run against base and against every fit setting. Three checks
+  exist already — the page's own goal entry, `pointerMissShare` in
+  `verify.json`, and the `budget` check for turns; the new work is the probe
+  pages and a hallucination check that reads a run's actions against the flow
+  the probe offers. A real page enters as a snapshot under the environment's
+  `site/`, never as a live fetch.
 - Keep the completion pages as the guard, and keep evaluating both directions;
   the run above is the evidence that a one-sided mixture only moves completion.
 

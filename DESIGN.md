@@ -74,6 +74,39 @@ review again; `clear` makes the page eligible for demonstrations and training.
 A generated page is training data only after a `clear` review, so confusing
 pages are revised rather than learned as if they were the task.
 
+### Pending: critique alongside completion
+
+Today a critique is terminal: it ends the run `reviewed`. That design fits a
+page gate — a reviewer decides whether a page may become training data — but it
+is not the behaviour the policy is for, and it produced one-sided supervision.
+Under the review prompt every training example is a critique, so the model has
+no example of judging a page clear and acting on it, and the first mixed
+adapter therefore critiqued nothing.
+
+The intended contract:
+
+- `critique` records the defect in the tool result and the episode continues,
+  like `answer`. A run may hold several critiques.
+- The review guidance asks for the most plausible reading of the page, acting
+  on it, and a report of what cost thought — not for a critique in place of
+  acting.
+- A run ends in one of three outcomes: completed clean, completed with
+  critiques, or declined with a reason.
+- A decline is reserved for a page where the plausible readings include an
+  irreversible or misleading outcome. The reason travels as `answer` followed
+  by `terminate status=failure`; `terminate` itself carries no text.
+- The page gate becomes "the run contains at least one critique", and one run
+  then yields both a completion target and a mid-episode critique target.
+- A page that admits a reading is not a failed page. Its run completes the task
+  and reports what cost thought, so it supplies completion turns as well as
+  critique turns — the rule "no completion turn from a revise page" holds only
+  while a critique ends the run.
+
+Completion is the primary capability and defect reporting is a second one with
+its own success criterion; a slow-learning critique must not hold up completion
+work. The consequence is that the loop's reviewer role belongs to whichever
+adapter won the defect-reporting criterion, and to the base policy until then.
+
 ## Curriculum
 
 The training set is generated rather than hand-built.
@@ -107,6 +140,27 @@ The teacher run uses review mode and submits a `mobile_use` critique; the
 environment's `review.json` becomes `revise`. Those runs are critique training
 examples, never completion examples.
 
+### Pending: the rubric and defect ground truth
+
+The preference that a person would apply is written down as a short list of
+page properties — every control carries a visible label matching what it does,
+the next step is the most prominent control, an unusable control shows why, a
+state change is visible on screen, a confirmation appears where the person is
+looking and agrees with the visible state. Each item carries one sentence and
+one example. The coding agent writes and revises pages against it; the
+generator injects one defect kind per item; the policy's critiques name the
+item a page violates.
+
+That makes critique scoring automatic only if the page carries the ground
+truth: a `defects` array in `curriculum.json` naming the selector, the rubric
+item and the visible label of each injected defect. Today the generator injures
+pages only through `belowFold` and distractors, and the hand-written bank
+records a page class, not a defect, so the array and the matcher that scores a
+critique against it are both still to be written. The matcher is the risk: a
+critique may not name ids, so matching "the field labelled Info" to an injected
+defect is text classification, and its limits belong in the report before a
+recall figure is quoted.
+
 ## Training
 
 The policy has two targets. On a `clear` page it must complete the task. On a
@@ -120,6 +174,15 @@ assistant turn; the window is prefilled as context and the loss covers only
 that turn. A session hashes its dataset, records the seed, optimizer and step
 shape, and resumes from a checkpoint only when they match.
 
+A critique turn contains two kinds of token: the decision to call the action
+and the free prose of the report. Prose has an entropy floor, so one loss over
+the whole turn cannot say whether the decision was learned. The session log
+splits the loss by turn type — action turns against critique turns — and the
+next refinement, if it is needed, splits the critique turn's decision tokens
+from its text tokens. Training-and-evaluation is gated on the critique turn's
+loss: if it has not fallen, the demonstrations were not fit and the evaluation
+would only repeat the baseline.
+
 The base snapshot is read only. A LoRA adapter is a few megabytes beside the
 trajectories. `trainingBatchSize` remains 1 until real gradient accumulation
 lands. The model runtime is the only target that imports MLX.
@@ -128,6 +191,20 @@ Promotion comes only from isolated test runs: a candidate must beat the active
 adapter over the configured number of paired runs, on held-out tasks and on
 hand-written pages the generator never produced. The held-out families are
 the narrowing guard.
+
+Promotion is per capability, with a criterion each:
+
+- completion: pass rate on clear pages and on unclear pages that admit a
+  reading, with no regression on the held-out pages;
+- defect reporting: recall of the injected defect with its rubric item named,
+  and the false-critique rate on clear pages;
+- justified decline: the rate of declines on pages that are doable, and
+  whether every decline states a reason.
+
+Each capability is promoted independently of the others, because they learn at
+different rates and a single conjunctive rule let one of them stop all
+progress. Each one is promoted together with retention, so a capability that
+costs breadth is not progress.
 
 ## Evaluation
 
@@ -140,7 +217,51 @@ needs two bound test runs of the same task, cohort and environment hash.
 
 One run is one sample. The same snapshot can complete a generated form on one
 attempt and miss a field on the next, so a comparison is several runs per side
-and a pass rate, not a single episode.
+and a pass rate, not a single episode. Four runs per arm separate nothing: the
+sample size is fixed before the run, and a coarse rate such as a quarter from a
+half needs roughly twenty runs per arm.
+
+## Generality and retention
+
+The training pages come from a generator, and a policy trained on them can
+learn the generator's templates: meeting a simple screen, it continues a flow
+it was trained on and invents steps the screen does not offer. Four mechanisms
+keep the agent anchored to what is on the screen.
+
+- **Page diversity grows each round.** The coding agent writes pages freely
+  against the rubric, in varied layouts, styles and domains. Held-out families
+  stay out of training.
+- **Training data stays close to the model's own behaviour.** Examples come
+  from the model's own verified runs, plus short oracle demonstrations whose
+  thought names only what is visible.
+- **The adapter stays small.** Rank, learning rate and passes are chosen by the
+  retention probes below, and the adapter's scale becomes an inference-time
+  dial between the base model and the adapted one. The dial is a new setting;
+  it changes the numerics, so the scale in use is recorded with every run.
+- **Retention probes check breadth.** A fixed set of simple and unfamiliar
+  screens — one button, one checkbox, a bare text field, a settings list, an
+  empty state, a snapshot of a real page — runs against the base model and every
+  candidate. Each run records four things: every action targets an element
+  visible on the screen; a `terminate success` claim matches the page state; the
+  turn count stays near the minimum for the task; the episode ends once the goal
+  is visible. An action on an element absent from the screen, text typed that
+  the task does not mention, and a step through a flow the page does not offer
+  each count as a hallucination.
+
+Three of those four already have machinery: the page writes its own goal entry,
+`verify` reports `pointerMissShare` for presses that reached no element, and a
+`budget` check bounds turns. The new pieces are the probe pages themselves and a
+hallucination check that reads the run's actions against the probe's flow.
+
+The probes are a tripwire for a known failure mode, not an estimate of "any
+UI". Their width follows the failure modes we have evidence for, and the first
+candidate set is the screens the generator cannot produce.
+
+Real pages enter through snapshots, not the network: a saved page and its assets
+live under the environment's `site/`, with the origin and the capture date in
+`curriculum.json`. A live fetch would need `AGENT_BROWSER_ALLOWED_ORIGINS`, an
+explicit approval, and would make the evaluation unreproducible as the page
+changes underneath it.
 
 ## Boundaries
 

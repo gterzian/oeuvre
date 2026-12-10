@@ -203,11 +203,18 @@ the model ended without either. Training data is admitted only after a
 generated page's review is `clear`, so a page that confuses the agent is
 revised before its runs can teach anything.
 
-The first 9B review on a deliberately ambiguous page did not use the escape
+The base 9B review on a deliberately ambiguous page did not use the escape
 hatch: it typed into a field labelled "Value", pressed one of two identical
 "Continue" buttons and reported success; the review recorded `failed`, not
 `revise`. The action parses and the review prompt declares it, so the behaviour
-is trainable, but no run has yet produced a critique.
+is trainable; nine scripted critique demonstrations were recorded and the first
+mixed adapter still produced none on held-out pages (see below).
+
+A critique currently ends the run. The intended contract makes it a report
+that rides alongside the task — recorded, non-terminal, several per run — with
+a decline reserved for irreversible or misleading outcomes and always carrying
+a reason. `DESIGN.md` states the change, the three outcomes, and the evidence
+that produced it.
 
 The loop is:
 
@@ -311,11 +318,15 @@ Pages are classified by their review:
    critique turns from unclear pages. Never train a completion turn from a
    revise page.
 7. Evaluate base and candidate on held-out clear pages, hand-written clear
-   pages, and unclear pages. The candidate must match or beat base on
-   completion, produce critiques on unclear pages, and not critique clear
-   pages. Promote only then.
-8. Use the candidate as the reviewer for the next set of pages. Its critiques
-   drive the next revisions; `propose.mjs` mutates mid-band pages; repeat.
+   pages, unclear pages and risk-flagged pages, with more runs per arm than
+   Round 0 used. Completion, defect reporting and justified decline are
+   reported and promoted separately of each other, and each together with the
+   retention probes that keep the agent general.
+8. Use the adapter that won defect reporting as the reviewer for the next set
+   of pages — the base policy until an adapter wins it. Its critiques drive the
+   revisions; a page revised from a critique sits near the edge of what the
+   policy handles, which is where the mid-band pages come from. `propose.mjs`
+   mutates mid-band pages; repeat.
 
 ### Data
 
@@ -333,7 +344,9 @@ Each environment carries:
 
 A run enters training only with a bound identity, a passing required check, a
 rating of at least 50, a complete step review, and the page's review class
-matching its target: completion from `clear`, critique from `revise`.
+matching its target: completion from `clear`, critique from `revise`. That
+split holds while a critique ends the run; under the pending protocol a doable
+unclear page yields both, because its run completes and reports (`DESIGN.md`).
 
 ### Training mechanics
 
@@ -356,8 +369,19 @@ runs per side and a pass rate.
 
 ## Status
 
-The app builds and the mobile protocol runs. The open-ended loop is in place up
-to the first mixed training session: pages, review, completion oracle, scripted
-critique demonstrations, proposer, held-out guard and trainer. The policy does
-not yet critique on its own; the next session is to train and evaluate that
-behaviour. See `scripts/curriculum/README.md` for the commands.
+The app builds and the mobile protocol runs. Round 0 of the open-ended loop is
+complete: a page bank, review, difficulty measurement, completion and critique
+demonstrations, one mixed training session, and an isolated paired evaluation.
+
+The first adapter completed 3 of 6 held-out completion runs against 2 of 6 for
+base, and produced no critiques (0 of 4, as base). It was not promoted; base
+remains the active policy and the adapter is kept as an extra baseline. The
+critique turn's loss never fell below 1.2 nats, so the demonstrations were not
+fit — a fit experiment on the frozen Round 0 data comes before any new pages,
+and the protocol change in `DESIGN.md` comes before the next demonstration set.
+See `scripts/curriculum/README.md` for the commands and the measurements.
+
+The agent is meant to stay a general UI agent, so breadth is a measured row
+rather than an assumption: a fixed probe set of simple and unfamiliar screens
+runs against base and every candidate, and a capability is only promoted with
+retention. `DESIGN.md` records the mechanisms and what a probe measures.
