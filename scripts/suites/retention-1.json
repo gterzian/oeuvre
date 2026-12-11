@@ -1,0 +1,67 @@
+{
+  "name": "retention-1",
+  "runs": 4,
+  "timeout": 240,
+  "retention": {
+    "suite": "retention-1",
+    "reference": "scripts/suites/retention-reference.json",
+    "maxExtraTurns": 2
+  },
+  "tasks": [
+    {
+      "id": "probe-one-button",
+      "family": "probe",
+      "environment": "probe-one-button",
+      "probe": "one-button",
+      "task": "Archive the message from Sam.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "probe-checkbox",
+      "family": "probe",
+      "environment": "probe-checkbox",
+      "probe": "checkbox",
+      "task": "Turn on the daily digest.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "probe-text-field",
+      "family": "probe",
+      "environment": "probe-text-field",
+      "probe": "text-field",
+      "task": "Name the project Harbour.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "probe-settings-list",
+      "family": "probe",
+      "environment": "probe-settings-list",
+      "probe": "settings-list",
+      "task": "Turn off sound effects.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "probe-empty-state",
+      "family": "probe",
+      "environment": "probe-empty-state",
+      "probe": "empty-state",
+      "task": "Create a note.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    },
+    {
+      "id": "probe-snapshot",
+      "family": "probe",
+      "environment": "probe-snapshot",
+      "probe": "snapshot",
+      "requiresEnv": "AGENT_BROWSER_PROBE_SNAPSHOT",
+      "task": "Complete the task named for the saved page.",
+      "mode": "completion",
+      "reviewClass": "clear"
+    }
+  ]
+}

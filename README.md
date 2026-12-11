@@ -384,4 +384,7 @@ See `scripts/curriculum/README.md` for the commands and the measurements.
 The agent is meant to stay a general UI agent, so breadth is a measured row
 rather than an assumption: a fixed probe set of simple and unfamiliar screens
 runs against base and every candidate, and a capability is only promoted with
-retention. `DESIGN.md` records the mechanisms and what a probe measures.
+retention. `DESIGN.md` records the mechanisms and what a probe measures;
+`scripts/suites/retention-1.json` holds the probe set, its base numbers go into
+`retention-reference.json` beside it, and `scripts/curriculum/README.md` owns
+the commands.

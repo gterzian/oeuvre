@@ -71,9 +71,25 @@ if (started?.error) {
   process.exit(1);
 }
 
+// `Agent.taskFinished` is the fast path, but it is an event on one CDP
+// connection: a second authorized client can consume it, and the run then has
+// no notification at all. The state read is the fallback, so a missed event
+// costs a poll interval instead of the whole timeout.
+const terminal = new Set(["finished", "stopped", "reviewed"]);
 const deadline = Date.now() + timeoutSeconds * 1000;
+let state = {};
+let lastStateCheck = 0;
 while (!finished && Date.now() < deadline) {
   await sleep(250);
+  if (!finished && Date.now() - lastStateCheck >= 1000) {
+    lastStateCheck = Date.now();
+    try {
+      state = await client.send("Agent.getState");
+    } catch {
+      state = {};
+    }
+    if (terminal.has(state.status)) finished = true;
+  }
 }
 if (!finished) {
   timedOut = true;
@@ -83,10 +99,9 @@ if (!finished) {
   }
 }
 
-let state = {};
 for (let attempt = 0; attempt < 20; attempt += 1) {
   state = await client.send("Agent.getState");
-  if (state.status === "finished" || state.status === "stopped") break;
+  if (terminal.has(state.status)) break;
   await sleep(150);
 }
 const browserLog = await dumpBrowserLog(client, jsEval);

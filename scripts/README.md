@@ -47,7 +47,17 @@
   evaluated where it was authored. A task with `"mode": "review"` runs the page
   in review mode; the report counts completion on the completion tasks,
   critiques on the unclear review tasks and false critiques on the clear review
-  tasks, and each run records its verdict, critique text and page hash.
+  tasks, and each run records its verdict, critique text and page hash. A task
+  may name a `probe` instead of a source: `curriculum/probes.mjs` writes the
+  page, and the run's hallucinations and turns are compared with
+  `scripts/suites/retention-reference.json` as a separate retention row. A task
+  whose `requiresEnv` variable is unset is recorded as skipped rather than
+  dropped.
+- `fit-sweep.mjs` prepares one fit-experiment root: it copies the frozen Round 0
+  dataset into a fresh data directory, sets `trainingDataset` and the
+  `trainingRank`, `trainingLearningRate`, `trainingPasses` and
+  `trainingCritiqueOversample` under test, then prints the launch command. One
+  root per setting; a trained root holds a candidate and is never reused.
 - `teacher.mjs` records a teacher run through the app's `Agent` domain.
   `start` creates the task, `act --file <call.json>` submits one `mobile_use`
   call with its grounded reasoning through the same pointer, result-line and
@@ -82,3 +92,7 @@ pages for the false-critique count.
 AGENT_BROWSER_DATA_DIR=$PWD/.data/eval-open-ended-1 \
   node scripts/run-suite.mjs scripts/suites/open-ended-1.json --adapter base --runs 2
 ```
+
+`scripts/suites/retention-1.json` is the breadth guard: it installs the six
+probes from `curriculum/probes.mjs` and compares them with the base numbers in
+`retention-reference.json`. Its commands are in `curriculum/README.md`.

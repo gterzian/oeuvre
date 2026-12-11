@@ -47,6 +47,10 @@ set without hand-building every app.
   `outcome-only` restates the task without naming the controls, and
   `below-fold` moves the form under a tall notice. A page that is always or
   never solved keeps a small exploratory share.
+- `probes.mjs` writes the retention probes: one button, one checkbox, a bare
+  text field, a settings list, an empty state, and a saved page the person
+  supplies. Each is one screen with a goal entry, a turn budget and a `flow`
+  check; the pages live in code and the suite installs them by name.
 
 ## Run a round
 
@@ -92,6 +96,42 @@ reported success instead of critiquing it. The `critique` action and its prompt
 declaration work; the behaviour does not, which makes the critique a training
 target rather than a finished policy.
 
+## Retention probes
+
+A probe is a tripwire for template continuation, not an estimate of "any UI"
+(`DESIGN.md`). `scripts/suites/retention-1.json` runs the six probes against an
+adapter, and `run-suite.mjs` compares each one with the base numbers in
+`scripts/suites/retention-reference.json`. A probe holds when no run has more
+hallucinations than the base maximum, no run adds more than the suite's
+`maxExtraTurns` turns, and a probe the base completed is not failed outright.
+
+`verify` counts a hallucination when a run acts on what the probe does not
+offer: a press on a control outside the declared `offered` set, a press that
+reached no element, typing the task does not mention, or a `terminate success`
+before the page's goal entry. The count is written to `verify.json` as
+`hallucinationCount`, with the violations in the `flow` check's evidence. A
+step taken after the flow ended is a separate `afterGoalCount`, because the
+page still offers it; the turn budget is what scores the extra step.
+
+Record the base reference from a fresh isolated root before measuring a
+candidate:
+
+```bash
+AGENT_BROWSER_DATA_DIR=$PWD/.data/eval-open-ended-2 \
+  node scripts/run-suite.mjs scripts/suites/retention-1.json --adapter base --runs 4
+```
+
+Then copy each probe's pass rate and its worst turn and hallucination counts
+into the reference table. The table is versioned with the suite: a new probe
+set is `retention-2`, and the reference is re-recorded rather than edited in
+place.
+
+The saved-page probe is supplied, never fetched. Point
+`AGENT_BROWSER_PROBE_SNAPSHOT` at a directory holding `site/index.html` and a
+`test.json` with its own goal, budget and flow. Without it the run reports that
+probe skipped and retention does not hold, because the gap is part of what the
+tripwire measures.
+
 ## First mixed session
 
 Round 0 (`open-ended-1`) trained 47 turns: 38 completion turns from five clear
@@ -115,13 +155,14 @@ demonstrations were not learned, so the policy had nothing to select.
 The critique was not fit, so it was never available to be selected. The order of
 work that follows:
 
-- **Fit first, on the frozen dataset.** Copy
-  `adapters/candidate-1796825951/dataset/` into a fresh root (the 47 turns are
-  already consumed in Round 0, so they will not be extracted again), raise the
-  rank to 16 and the learning rate to about 3e-5, and oversample the critique
-  turns about four times. Gate on the critique turn's loss, not on behaviour: a
-  mixture with no negative example cannot demonstrate restraint, only whether
-  the decision can be fit at all.
+- **Fit first, on the frozen dataset.** `scripts/fit-sweep.mjs` prepares a
+  fresh root per setting: it copies the frozen Round 0 dataset and points
+  `trainingDataset` at it, then writes the rank, learning rate, passes and
+  critique oversample. Copying the run directories instead does not work: a run
+  identity binds the absolute run directory, so a copied run is rejected. Gate
+  on the critique turn's loss, read from the `type=critique` steps, not on
+  behaviour: a mixture with no negative example cannot demonstrate restraint,
+  only whether the decision can be fit at all.
 - **Split the loss by turn type**, and by decision and text within a critique
   turn if the turn-type split shows the decision is learned while the prose
   floor holds the mean up. Prose has an entropy floor, so one number over the

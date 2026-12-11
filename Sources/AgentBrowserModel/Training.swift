@@ -27,6 +27,11 @@ public struct TrainingExample: @unchecked Sendable {
     public var admissionHash: String
     public var cohort: String
     public var split: String
+    /// What the turn teaches: `critique` when the target calls the critique
+    /// action, `action` otherwise. The trainer oversamples by this label and
+    /// the step log carries it, so the critique loss is readable apart from
+    /// the action loss it sits beside.
+    public var turnType: String
 
     public init(
         systemPrompt: String,
@@ -42,7 +47,8 @@ public struct TrainingExample: @unchecked Sendable {
         contentHash: String = "",
         admissionHash: String = "",
         cohort: String = "development",
-        split: String = "development"
+        split: String = "development",
+        turnType: String = "action"
     ) {
         self.systemPrompt = systemPrompt
         self.messages = messages
@@ -58,6 +64,7 @@ public struct TrainingExample: @unchecked Sendable {
         self.admissionHash = admissionHash
         self.cohort = cohort
         self.split = split
+        self.turnType = turnType
     }
 }
 
@@ -175,6 +182,8 @@ public struct TrainingUpdate: Sendable {
     public var activeMemory: Int = 0
     public var cacheMemory: Int = 0
     public var peakMemory: Int = 0
+    /// The turn type of the step this update reports.
+    public var turnType: String = "action"
 }
 
 extension ModelRuntime {
@@ -337,7 +346,8 @@ extension ModelRuntime {
                         images: promptMessages.reduce(0) { $0 + $1.images.count },
                         activeMemory: Memory.activeMemory,
                         cacheMemory: Memory.cacheMemory,
-                        peakMemory: Memory.peakMemory
+                        peakMemory: Memory.peakMemory,
+                        turnType: example.turnType
                     ))
                     if shouldStop() { break }
                 }

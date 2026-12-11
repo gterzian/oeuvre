@@ -37,6 +37,7 @@ import {
   writeImmutableJSON,
   writeJSON,
 } from "../../.agents/skills/agent-browser-test/scripts/lib.mjs";
+import { RUBRIC_VERSION } from "./rubric.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../..");
@@ -246,6 +247,7 @@ async function main() {
 
     const review = {
       schemaVersion: 1,
+      rubricVersion: RUBRIC_VERSION,
       name,
       task,
       runDir,

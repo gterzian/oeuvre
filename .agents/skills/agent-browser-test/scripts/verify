@@ -11,6 +11,7 @@ import {
   validateRunIdentity,
   writeJSON,
 } from "./lib.mjs";
+import { evaluateFlow, mobileActions } from "./flow.mjs";
 
 const parsed = parseArgs(process.argv.slice(2));
 const name = parsed.positional[0];
@@ -125,6 +126,27 @@ function evaluate(check) {
         pass: steps <= (check.maxSteps ?? 20),
         evidence: [{ line: 0, raw: `turns ${steps}, budget ${check.maxSteps}` }],
         actual: steps,
+      };
+    }
+    case "flow": {
+      // The page's own goal entry is the state a success claim has to match;
+      // the flow is the set of steps the page offers.
+      const goal = (test.checks ?? []).find(
+        (candidate) => candidate.kind === "entry" && candidate.required
+      );
+      const goalReached = goal ? Boolean(findEntry(goal.name, goal.data)) : false;
+      const outcome = evaluateFlow({
+        flow: check.flow ?? [],
+        offered: check.offered ?? null,
+        mentions: check.mentions ?? [],
+        goalReached,
+        actions: mobileActions(conversation),
+      });
+      return {
+        pass: outcome.count === 0,
+        count: outcome.count,
+        afterGoal: outcome.afterGoal,
+        evidence: outcome.violations.map((violation) => ({ line: 0, raw: violation })),
       };
     }
     case "language": {
@@ -323,6 +345,8 @@ if (record.status === "reviewed") {
     turnCount: record.turnCount ?? 0,
     timedOut: Boolean(record.timedOut),
     pointerMissShare: 0,
+    hallucinationCount: null,
+    afterGoalCount: null,
     verifiedAt: new Date().toISOString(),
     checks: [],
     record,
@@ -363,6 +387,12 @@ const pointerEvents = entries.filter((entry) =>
 const missed = pointerEvents.filter((entry) => !entry.target);
 const pointerMissShare = pointerEvents.length ? missed.length / pointerEvents.length : 0;
 
+// A page that declares a flow scores the run's actions against it; a page
+// without one reports no count rather than a zero that would read as clean.
+const flowResult = results.find((result) => result.kind === "flow");
+const hallucinationCount = flowResult ? flowResult.count : null;
+const afterGoalCount = flowResult ? flowResult.afterGoal : null;
+
 const report = {
   schemaVersion: 1,
   verifierVersion: 1,
@@ -379,6 +409,8 @@ const report = {
   turnCount: record.turnCount ?? 0,
   timedOut: Boolean(record.timedOut),
   pointerMissShare,
+  hallucinationCount,
+  afterGoalCount,
   verifiedAt: new Date().toISOString(),
   checks: results,
   record,
@@ -388,7 +420,7 @@ await writeJSON(join(runMeta.runDir, "step-reviews.json"), reviewSteps(record, c
 
 const out = [];
 out.push(`verify ${name}: ${verdict.toUpperCase()} score ${(score * 100).toFixed(1)}% (threshold ${(threshold * 100).toFixed(0)}%)`);
-out.push(`turns ${report.turnCount}, action batches ${report.stepCount}${report.timedOut ? " (timed out)" : ""}, pointer events on no element ${(pointerMissShare * 100).toFixed(1)}%`);
+out.push(`turns ${report.turnCount}, action batches ${report.stepCount}${report.timedOut ? " (timed out)" : ""}, pointer events on no element ${(pointerMissShare * 100).toFixed(1)}%${hallucinationCount === null ? "" : `, hallucinations ${hallucinationCount}`}${afterGoalCount === null ? "" : `, steps after the goal ${afterGoalCount}`}`);
 for (const result of results) {
   out.push(
     `${result.pass ? "PASS" : "FAIL"} ${result.id ?? result.kind} (${result.kind}, weight ${result.weight}${result.required ? ", required" : ""})`

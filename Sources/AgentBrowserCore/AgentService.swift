@@ -435,7 +435,7 @@ final class AgentService {
             let stepLoss = update.stepLoss.map { String(format: "%.4f", $0) } ?? "-"
             var line = "trainer \(update.state) step=\(update.step) loss=\(mean) step_loss=\(stepLoss) elapsed=\(String(format: "%.1f", update.elapsed))s"
             if update.state == "training" {
-                line += " tokens=\(update.tokens) turn=\(update.turn) images=\(update.images)"
+                line += " type=\(update.turnType) tokens=\(update.tokens) turn=\(update.turn) images=\(update.images)"
                 line += " active=\(update.activeMemory / 1_048_576)MB"
                 line += " cache=\(update.cacheMemory / 1_048_576)MB"
                 line += " peak=\(update.peakMemory / 1_048_576)MB"

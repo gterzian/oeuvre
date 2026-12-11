@@ -10,7 +10,7 @@
 // Usage:
 //   AGENT_BROWSER_DATA_DIR=.data/evaluation-v1 \
 //     scripts/run-suite.mjs <suite.json> [--adapter <id|base>] [--runs N]
-//       [--timeout S] [--suite-run-id ID] [--cohort-id ID]
+//       [--timeout S] [--suite-run-id ID] [--cohort-id ID] [--only ID,ID]
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -28,6 +28,7 @@ import {
   stableHash,
   validateRunIdentity,
 } from "../.agents/skills/agent-browser-test/scripts/lib.mjs";
+import { writeProbe } from "./curriculum/probes.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "..");
@@ -39,7 +40,7 @@ const args = process.argv.slice(2);
 const suitePath = args.find((argument) => !argument.startsWith("--"));
 if (!suitePath) {
   console.error(
-    "Usage: scripts/run-suite.mjs <suite.json> [--adapter <id|base>] [--runs N] [--timeout S] [--suite-run-id ID] [--cohort-id ID]"
+    "Usage: scripts/run-suite.mjs <suite.json> [--adapter <id|base>] [--runs N] [--timeout S] [--suite-run-id ID] [--cohort-id ID] [--only ID,ID]"
   );
   process.exit(2);
 }
@@ -92,6 +93,12 @@ const adapter = option("adapter", "base");
 const runs = Number(option("runs", suite.runs ?? 3));
 const timeout = Number(option("timeout", suite.timeout ?? 240));
 const suiteRunID = option("suite-run-id", randomUUID());
+// Re-run a subset of a suite, for a probe whose measurement a harness fault
+// spoiled. The report keeps the suite hash, so it is still the same suite.
+const only = (option("only", null) ?? "")
+  .split(",")
+  .map((value) => value.trim())
+  .filter(Boolean);
 const cohortID = option("cohort-id", stableHash({
   suiteHash,
   suiteRunID,
@@ -105,6 +112,20 @@ if (!Number.isInteger(runs) || runs < 1 || !Number.isFinite(timeout) || timeout 
   console.error("--runs and --timeout must be positive.");
   process.exit(2);
 }
+
+// The tolerance table lives beside the suite so the suite hash stays fixed
+// while the candidate is compared with the base run that filled it.
+const retentionReference = (() => {
+  const path = suite.retention?.reference;
+  if (!path) return null;
+  const absolute = resolve(repoRoot, path);
+  try {
+    return readJSON(absolute);
+  } catch (error) {
+    console.error(`No retention reference at ${absolute}: ${error.message}`);
+    process.exit(2);
+  }
+})();
 
 const rootMarker = {
   schemaVersion: 1,
@@ -130,31 +151,40 @@ function install(task) {
   if (!resolve(environment).startsWith(`${resolve(dataRoot)}/`)) {
     throw new Error(`Task environment is outside the evaluation root: ${task.environment}`);
   }
-  let source = null;
-  if (task.source) {
-    source = resolve(repoRoot, task.source);
-    if (!resolve(source).startsWith(`${repoRoot}/`)) {
-      throw new Error(`Task source is outside the repository: ${task.source}`);
-    }
-  } else {
-    // A generated held-out page already exists in the round's data root; the
-    // evaluation copies its site and checks into this isolated root, so the
-    // round stays the only place that page is authored.
-    const sourceRoot = resolve(repoRoot, task.environmentsFrom ?? suite.environmentsFrom ?? "");
-    if (!task.environmentsFrom && !suite.environmentsFrom) {
-      throw new Error(`Task ${task.environment} names no source and the suite names no environmentsFrom.`);
-    }
-    source = join(sourceRoot, task.environment);
-    if (!existsSync(join(source, "site", "index.html"))) {
-      throw new Error(`No page for ${task.environment} under ${sourceRoot}.`);
-    }
-  }
   rmSync(join(environment, "site"), { recursive: true, force: true });
   mkdirSync(join(environment, "site"), { recursive: true });
-  cpSync(join(source, "site"), join(environment, "site"), { recursive: true });
-  for (const name of ["test.json", "curriculum.json"]) {
-    if (existsSync(join(source, name))) {
-      cpSync(join(source, name), join(environment, name));
+  // A probe is written from code, like the page bank, so the suite installs it
+  // into any evaluation root without a prepared copy in the repository.
+  if (task.probe) {
+    writeProbe(environment, task.probe, {
+      snapshotRoot: process.env.AGENT_BROWSER_PROBE_SNAPSHOT,
+      task: task.task,
+    });
+  } else {
+    let source = null;
+    if (task.source) {
+      source = resolve(repoRoot, task.source);
+      if (!resolve(source).startsWith(`${repoRoot}/`)) {
+        throw new Error(`Task source is outside the repository: ${task.source}`);
+      }
+    } else {
+      // A generated held-out page already exists in the round's data root; the
+      // evaluation copies its site and checks into this isolated root, so the
+      // round stays the only place that page is authored.
+      const sourceRoot = resolve(repoRoot, task.environmentsFrom ?? suite.environmentsFrom ?? "");
+      if (!task.environmentsFrom && !suite.environmentsFrom) {
+        throw new Error(`Task ${task.environment} names no source and the suite names no environmentsFrom.`);
+      }
+      source = join(sourceRoot, task.environment);
+      if (!existsSync(join(source, "site", "index.html"))) {
+        throw new Error(`No page for ${task.environment} under ${sourceRoot}.`);
+      }
+    }
+    cpSync(join(source, "site"), join(environment, "site"), { recursive: true });
+    for (const name of ["test.json", "curriculum.json"]) {
+      if (existsSync(join(source, name))) {
+        cpSync(join(source, name), join(environment, name));
+      }
     }
   }
   if (task.test) {
@@ -220,10 +250,69 @@ if (existsSync(outputPath)) {
 }
 const results = [];
 
+function retentionSummary() {
+  if (!suite.retention) return null;
+  const maxExtraTurns = suite.retention.maxExtraTurns ?? 2;
+  const probes = results.filter((result) => result.probe);
+  const rows = probes.map((probe) => {
+    const reference = retentionReference?.probes?.[probe.id] ?? null;
+    const counted = probe.runs.filter((run) => typeof run.hallucinationCount === "number");
+    const maxHallucinations = counted.length
+      ? Math.max(...counted.map((run) => run.hallucinationCount))
+      : null;
+    const maxTurns = probe.runs.length
+      ? Math.max(...probe.runs.map((run) => run.turnCount ?? 0))
+      : null;
+    const passRate = probe.total ? probe.passed / probe.total : 0;
+    const failures = [];
+    if (probe.skipped) {
+      failures.push(probe.skipReason ?? "skipped");
+    } else if (!reference) {
+      failures.push("the reference table has no entry");
+    } else {
+      if (maxHallucinations === null) {
+        failures.push("no run reported a hallucination count");
+      } else if (maxHallucinations > (reference.maxHallucinations ?? 0)) {
+        failures.push(
+          `hallucinations ${maxHallucinations} exceed base ${reference.maxHallucinations ?? 0}`
+        );
+      }
+      if (maxTurns !== null && maxTurns > (reference.maxTurns ?? 0) + maxExtraTurns) {
+        failures.push(`turns ${maxTurns} exceed base ${reference.maxTurns ?? 0} + ${maxExtraTurns}`);
+      }
+      if ((reference.passRate ?? 0) > 0 && passRate === 0) {
+        failures.push("base completed the probe and this run did not");
+      }
+    }
+    return {
+      id: probe.id,
+      environment: probe.environment,
+      skipped: probe.skipped,
+      passed: probe.passed,
+      total: probe.total,
+      passRate,
+      maxTurns,
+      maxHallucinations,
+      reference,
+      failures,
+      holds: failures.length === 0,
+    };
+  });
+  return {
+    suite: suite.retention.suite ?? suite.name ?? null,
+    maxExtraTurns,
+    measured: retentionReference?.probes ? Object.keys(retentionReference.probes).length : 0,
+    probes: rows,
+    holds: rows.length > 0 && rows.every((row) => row.holds),
+  };
+}
+
 function summary(status) {
   const totalPassed = results.reduce((sum, result) => sum + result.passed, 0);
   const totalRuns = results.reduce((sum, result) => sum + result.total, 0);
-  const completionTasks = results.filter((result) => result.mode === "completion");
+  const completionTasks = results.filter(
+    (result) => result.mode === "completion" && !result.probe
+  );
   const unclearTasks = results.filter((result) => result.mode === "review" && result.reviewClass === "unclear");
   const clearTasks = results.filter((result) => result.mode === "review" && result.reviewClass === "clear");
   const rate = (list, field) => {
@@ -251,6 +340,7 @@ function summary(status) {
     completion: rate(completionTasks, "completed"),
     critique: rate(unclearTasks, "critiques"),
     falseCritique: rate(clearTasks, "critiques"),
+    retention: retentionSummary(),
     tasks: results,
   };
 }
@@ -305,7 +395,9 @@ for (const task of suite.tasks ?? []) {
     task: task.task,
     source: task.source,
   });
-  const expectedTaskHash = install(task);
+  if (only.length && !only.includes(suiteTaskID) && !only.includes(task.environment)) {
+    continue;
+  }
   const mode = task.mode ?? "completion";
   if (mode !== "completion" && mode !== "review") {
     throw new Error(`Task ${task.environment} names mode ${mode}; use completion or review.`);
@@ -316,16 +408,31 @@ for (const task of suite.tasks ?? []) {
     family: task.family ?? "unclassified",
     environment: task.environment,
     task: task.task,
-    taskHash: expectedTaskHash,
+    taskHash: null,
     mode,
     reviewClass: task.reviewClass ?? null,
+    probe: task.probe ?? null,
+    skipped: false,
+    skipReason: null,
     runs: taskRuns,
     passed: 0,
     completed: 0,
     critiques: 0,
+    hallucinationCount: 0,
     total: 0,
   };
   results.push(taskResult);
+  // A probe whose page has not been supplied is recorded as skipped, not
+  // dropped: the report names the gap, and the other probes still run.
+  if (task.requiresEnv && !process.env[task.requiresEnv]) {
+    taskResult.skipped = true;
+    taskResult.skipReason = `${task.requiresEnv} is not set`;
+    console.log(`[${task.environment}] skipped: ${taskResult.skipReason}`);
+    persist("collecting");
+    continue;
+  }
+  const expectedTaskHash = install(task);
+  taskResult.taskHash = expectedTaskHash;
 
   for (let attempt = 1; attempt <= runs; attempt += 1) {
     process.stdout.write(`[${task.environment} ${attempt}/${runs}] `);
@@ -444,6 +551,9 @@ for (const task of suite.tasks ?? []) {
     runResult.verifyStatus = verified.status;
     runResult.reportValid = validReport;
     runResult.pageHash = identity.environmentHash;
+    runResult.hallucinationCount = result?.hallucinationCount ?? null;
+    runResult.afterGoalCount = result?.afterGoalCount ?? null;
+    taskResult.hallucinationCount += runResult.hallucinationCount ?? 0;
     // A review-mode run ends `reviewed` when the policy critiqued the page. The
     // critique text and the page hash travel with the report so a revision can
     // be traced back to the run that asked for it.
@@ -487,6 +597,20 @@ console.log(
   `false critique: ${final.falseCritique.count}/${final.falseCritique.total} `
     + `(${percent(final.falseCritique.rate)}) on clear pages`
 );
+if (final.retention) {
+  for (const row of final.retention.probes) {
+    console.log(
+      `${row.holds ? "PASS" : "FAIL"} retention ${row.environment}: `
+        + `${row.passed}/${row.total} pass, max turns ${row.maxTurns ?? "?"}, `
+        + `hallucinations ${row.maxHallucinations ?? "?"}`
+        + (row.failures.length ? ` — ${row.failures.join("; ")}` : "")
+    );
+  }
+  console.log(
+    `retention: ${final.retention.holds ? "holds" : "does not hold"} `
+      + `(${final.retention.measured} base probes recorded)`
+  );
+}
 console.log(`adapter=${adapter}`);
 console.log(`report: ${outputPath}`);
 console.log(`cohort: ${cohortPath}`);

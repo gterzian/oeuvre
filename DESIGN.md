@@ -181,7 +181,11 @@ splits the loss by turn type — action turns against critique turns — and the
 next refinement, if it is needed, splits the critique turn's decision tokens
 from its text tokens. Training-and-evaluation is gated on the critique turn's
 loss: if it has not fallen, the demonstrations were not fit and the evaluation
-would only repeat the baseline.
+would only repeat the baseline. The fit experiment sets `trainingRank`,
+`trainingLearningRate`, `trainingPasses` and `trainingCritiqueOversample` in
+`settings.json`; a critique turn is repeated in place by the oversample and the
+step log carries `type=critique`, so its loss is read apart from the action
+loss it shares a session with.
 
 The base snapshot is read only. A LoRA adapter is a few megabytes beside the
 trajectories. `trainingBatchSize` remains 1 until real gradient accumulation
@@ -248,10 +252,16 @@ keep the agent anchored to what is on the screen.
   the task does not mention, and a step through a flow the page does not offer
   each count as a hallucination.
 
-Three of those four already have machinery: the page writes its own goal entry,
-`verify` reports `pointerMissShare` for presses that reached no element, and a
-`budget` check bounds turns. The new pieces are the probe pages themselves and a
-hallucination check that reads the run's actions against the probe's flow.
+All four have machinery: the page writes its own goal entry, `verify` reports
+`pointerMissShare` for presses that reached no element, a `budget` check bounds
+turns, and a `flow` check reads the run's `mobile_use` calls against the steps
+the probe declares. A press on a control the page does not offer, a press
+that reached no element, text the task does not mention and a `terminate
+success` before the goal entry are hallucinations; a press on a control the
+page draws but the task does not need is a wrong step the turn budget covers,
+and one taken after the flow ends is recorded separately. `verify` writes the
+counts and `run-suite` compares them with the base numbers in the suite's
+reference table.
 
 The probes are a tripwire for a known failure mode, not an estimate of "any
 UI". Their width follows the failure modes we have evidence for, and the first

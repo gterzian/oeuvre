@@ -45,7 +45,14 @@ copies `trace.js` next to the page, and `prompt` reads
    cell it moves to and the control the previous result line reported. A
    `mobile_use` thought is checked against the visible labels the environment
    declares in `test.json` under `labels`; without labels there is nothing for
-   that branch to read. Make the check required when the run is training data:
+   that branch to read. A `flow` check declares the steps the page offers, the
+   controls a press may reach (`offered`) and the text the task mentions;
+   `verify` counts a press on a control the page does not offer, a press that
+   reached no element, text the task does not mention and a `terminate success`
+   before the goal entry as hallucinations, and reports the count as
+   `hallucinationCount`. A step taken after the flow ended is reported
+   separately as `afterGoalCount`. Make the check required when the run is
+   training data:
    it is what makes a success evidence of grounded language rather than of a
    lucky batch.
 6. Check the page's geometry with `scripts/cells`. It samples a 20 by 12 test

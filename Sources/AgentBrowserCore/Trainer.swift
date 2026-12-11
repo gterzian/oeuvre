@@ -83,6 +83,9 @@ struct TrainerUpdate: Sendable {
     var activeMemory: Int = 0
     var cacheMemory: Int = 0
     var peakMemory: Int = 0
+    /// The trained turn's type, so the step log separates the critique loss
+    /// from the action loss it shares a mean with.
+    var turnType: String = "action"
 }
 
 /// Watches the trajectories directory and turns rated runs into examples. A
@@ -238,7 +241,26 @@ final class Trainer: @unchecked Sendable {
                 try? await Task.sleep(for: .seconds(10))
                 continue
             }
-            let collected = collectExamples(settings)
+            let collected: CollectedExamples
+            if let datasetPath = settings.trainingDataset, !datasetPath.isEmpty {
+                // The fit experiment trains from a frozen dataset: it carries
+                // the examples and images, so nothing is collected from runs.
+                do {
+                    collected = try collectedFromDataset(
+                        try loadDataset(at: URL(fileURLWithPath: datasetPath))
+                    )
+                } catch {
+                    failedSession = error.localizedDescription
+                    set(
+                        state: "stopped",
+                        message: "Training failed on the frozen dataset: \(error.localizedDescription)"
+                    )
+                    try? await Task.sleep(for: .seconds(30))
+                    continue
+                }
+            } else {
+                collected = collectExamples(settings)
+            }
             if collected.examples.count < settings.trainingSessionExamples {
                 set(
                     state: "waiting",
@@ -264,6 +286,8 @@ final class Trainer: @unchecked Sendable {
         var initialStep: Int
         var randomSeed: UInt64
         var learningRate: Float
+        var rank: Int
+        var critiqueOversample: Int
     }
 
     private struct CollectedExamples {
@@ -329,6 +353,47 @@ final class Trainer: @unchecked Sendable {
         var recentCaptures: Int
         var randomSeed: UInt64
         var learningRate: Float
+        /// Older records predate the field; one pass over the examples is the
+        /// behaviour they were written with.
+        var critiqueOversample: Int
+
+        private enum CodingKeys: String, CodingKey {
+            case datasetHash, exampleCount, passes, checkpointEvery, recentCaptures
+            case randomSeed, learningRate, critiqueOversample
+        }
+
+        init(
+            datasetHash: String,
+            exampleCount: Int,
+            passes: Int,
+            checkpointEvery: Int,
+            recentCaptures: Int,
+            randomSeed: UInt64,
+            learningRate: Float,
+            critiqueOversample: Int
+        ) {
+            self.datasetHash = datasetHash
+            self.exampleCount = exampleCount
+            self.passes = passes
+            self.checkpointEvery = checkpointEvery
+            self.recentCaptures = recentCaptures
+            self.randomSeed = randomSeed
+            self.learningRate = learningRate
+            self.critiqueOversample = critiqueOversample
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            datasetHash = try container.decode(String.self, forKey: .datasetHash)
+            exampleCount = try container.decode(Int.self, forKey: .exampleCount)
+            passes = try container.decode(Int.self, forKey: .passes)
+            checkpointEvery = try container.decode(Int.self, forKey: .checkpointEvery)
+            recentCaptures = try container.decode(Int.self, forKey: .recentCaptures)
+            randomSeed = try container.decode(UInt64.self, forKey: .randomSeed)
+            learningRate = try container.decode(Float.self, forKey: .learningRate)
+            critiqueOversample =
+                try container.decodeIfPresent(Int.self, forKey: .critiqueOversample) ?? 1
+        }
     }
 
     private struct ExperienceTransition: Codable {
@@ -380,6 +445,8 @@ final class Trainer: @unchecked Sendable {
         let directory = AppPaths.adapters.appendingPathComponent(id, isDirectory: true)
         let passes = max(1, settings.trainingPasses)
         let learningRate = settings.trainingLearningRate ?? 1e-5
+        let rank = max(1, settings.trainingRank)
+        let critiqueOversample = max(1, settings.trainingCritiqueOversample)
         let datasetHash = TrainingDigest.dataset(collected.examples.map(\.contentHash))
         var cohortCounts = [
             "teacher": 0,
@@ -400,8 +467,9 @@ final class Trainer: @unchecked Sendable {
             datasetCohorts: cohortCounts,
             datasetSchemaVersion: 1,
             hyperparameters: [
-                "rank": "8",
+                "rank": "\(rank)",
                 "scale": "2",
+                "critique_oversample": "\(critiqueOversample)",
                 "learning_rate": "\(learningRate)",
                 "batch_size": "1",
                 "passes": "\(passes)",
@@ -433,7 +501,9 @@ final class Trainer: @unchecked Sendable {
             checkpointEvery: settings.checkpointEverySteps,
             initialStep: 0,
             randomSeed: randomSeed,
-            learningRate: Float(learningRate)
+            learningRate: Float(learningRate),
+            rank: rank,
+            critiqueOversample: critiqueOversample
         )
     }
 
@@ -442,10 +512,16 @@ final class Trainer: @unchecked Sendable {
         let id = session.id
         let directory = session.directory
         sessionStartedAt = Date()
+        // The oversample repeats critique turns in place, so the step count is
+        // the expanded pass, not the collected example count.
+        let passExamples = Self.expanded(
+            session.examples,
+            critiqueOversample: session.critiqueOversample
+        )
         let scope =
             session.passes > 1
-            ? "\(session.examples.count) examples \(session.passes) times each"
-            : "\(session.examples.count) examples"
+            ? "\(passExamples.count) examples \(session.passes) times each"
+            : "\(passExamples.count) examples"
         let resume = session.initialStep > 0
         set(
             state: "training",
@@ -460,13 +536,21 @@ final class Trainer: @unchecked Sendable {
                 session = try writeNewSession(session)
             }
             adapterStore.write(session.manifest)
-            let sessionExamples = (0 ..< max(1, session.passes)).flatMap { _ in session.examples }
+            let sessionExamples = (0 ..< max(1, session.passes)).flatMap { _ in passExamples }
             let result = try await runtime.train(
                 examples: sessionExamples,
                 adapterDirectory: directory,
                 parentAdapterDirectory: session.manifest.parentAdapter.flatMap { adapterStore.directory(for: $0) },
                 configuration: TrainingConfiguration(
                     checkpointEvery: session.checkpointEvery,
+                    adapterConfig: .init(
+                        numLayers: 4,
+                        loraParameters: .init(
+                            rank: session.rank,
+                            scale: 2.0,
+                            dropout: 0.0
+                        )
+                    ),
                     learningRate: session.learningRate,
                     batchSize: 1,
                     randomSeed: session.randomSeed,
@@ -488,7 +572,8 @@ final class Trainer: @unchecked Sendable {
                         images: update.images,
                         activeMemory: update.activeMemory,
                         cacheMemory: update.cacheMemory,
-                        peakMemory: update.peakMemory
+                        peakMemory: update.peakMemory,
+                        turnType: update.turnType
                     )
                 }
             )
@@ -564,7 +649,6 @@ final class Trainer: @unchecked Sendable {
                   let dataset = try? loadDataset(in: directory),
                   dataset.hash == record.datasetHash,
                   dataset.examples.count == record.exampleCount,
-                  initialStep <= record.exampleCount * max(1, record.passes),
                   let examples = try? examples(from: dataset)
             else {
                 var abandoned = manifest
@@ -573,6 +657,20 @@ final class Trainer: @unchecked Sendable {
                 removeSession(in: directory)
                 continue
             }
+            let expanded = Self.expanded(
+                examples,
+                critiqueOversample: record.critiqueOversample
+            )
+            guard initialStep <= expanded.count * max(1, record.passes) else {
+                var abandoned = manifest
+                abandoned.status = "stopped"
+                adapterStore.write(abandoned)
+                removeSession(in: directory)
+                continue
+            }
+            // A checkpoint holds weights for the rank it was written with, so a
+            // resume reads the rank from its manifest rather than from settings.
+            let rank = Int(manifest.hyperparameters["rank"] ?? "") ?? 8
             return TrainingSession(
                 id: id,
                 directory: directory,
@@ -583,7 +681,9 @@ final class Trainer: @unchecked Sendable {
                 checkpointEvery: record.checkpointEvery,
                 initialStep: initialStep,
                 randomSeed: record.randomSeed,
-                learningRate: record.learningRate
+                learningRate: record.learningRate,
+                rank: rank,
+                critiqueOversample: record.critiqueOversample
             )
         }
         return nil
@@ -595,6 +695,37 @@ final class Trainer: @unchecked Sendable {
             examples.append(try trainingExample(from: entry))
         }
         return examples
+    }
+
+    /// One pass over the examples with each critique turn repeated. The order is
+    /// fixed, so a resumed session continues the same sequence from its
+    /// checkpoint instead of re-deriving a different one.
+    private static func expanded(
+        _ examples: [TrainingExample],
+        critiqueOversample: Int
+    ) -> [TrainingExample] {
+        guard critiqueOversample > 1 else { return examples }
+        return examples.flatMap { example in
+            example.turnType == "critique"
+                ? Array(repeating: example, count: critiqueOversample)
+                : [example]
+        }
+    }
+
+    /// A frozen dataset, read as the collection a session would have made from
+    /// runs. The dataset manifest already holds each example's window, target
+    /// and image paths, so this is the same example the extraction produced.
+    private func collectedFromDataset(_ dataset: SessionDataset) throws -> CollectedExamples {
+        var collected = CollectedExamples()
+        for entry in dataset.examples.sorted(by: { $0.ordinal < $1.ordinal }) {
+            collected.entries.append(
+                ExtractedExample(
+                    example: try trainingExample(from: entry),
+                    dataset: entry
+                )
+            )
+        }
+        return collected
     }
 
     @discardableResult
@@ -620,7 +751,8 @@ final class Trainer: @unchecked Sendable {
             checkpointEvery: frozen.checkpointEvery,
             recentCaptures: frozen.manifest.recentCaptures,
             randomSeed: frozen.randomSeed,
-            learningRate: frozen.learningRate
+            learningRate: frozen.learningRate,
+            critiqueOversample: frozen.critiqueOversample
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -646,8 +778,16 @@ final class Trainer: @unchecked Sendable {
                 for sourcePath in entry.record.messages[messageIndex].imagePaths {
                     let data = try Data(contentsOf: URL(fileURLWithPath: sourcePath))
                     let hash = TrainingDigest.sha256(data)
-                    guard entry.imageHashes[sourcePath] == hash else {
-                        throw TrainingDataError.sourceImageChanged(path: sourcePath)
+                    if entry.imageHashes[sourcePath] != hash {
+                        // A dataset frozen before the freeze recorded its own
+                        // destination paths names each image by the path it had
+                        // before freezing. The bytes are still recorded for the
+                        // example, so accept a recorded hash and re-key the
+                        // entry to the path the message now names.
+                        guard entry.imageHashes.values.contains(hash) else {
+                            throw TrainingDataError.sourceImageChanged(path: sourcePath)
+                        }
+                        entry.imageHashes[sourcePath] = hash
                     }
                     let extensionName = URL(fileURLWithPath: sourcePath).pathExtension
                     let name = String(hash.dropFirst("sha256:".count))
@@ -659,6 +799,9 @@ final class Trainer: @unchecked Sendable {
                         throw TrainingDataError.immutableImageConflict(path: destination.path)
                     }
                     imagePaths.append(destination.path)
+                    // Keep the manifest re-freezable: a later session reads the
+                    // image by the path this freeze writes, not the old one.
+                    entry.imageHashes[destination.path] = hash
                 }
                 entry.record.messages[messageIndex].imagePaths = imagePaths
             }
@@ -673,9 +816,13 @@ final class Trainer: @unchecked Sendable {
     }
 
     private func loadDataset(in directory: URL) throws -> SessionDataset {
-        let url = directory
-            .appendingPathComponent("dataset", isDirectory: true)
-            .appendingPathComponent("manifest.json")
+        try loadDataset(at: directory.appendingPathComponent("dataset", isDirectory: true))
+    }
+
+    /// A frozen dataset directory holds `manifest.json` and `images/`; its
+    /// manifest names the example images by path, and its own hash covers them.
+    private func loadDataset(at datasetDirectory: URL) throws -> SessionDataset {
+        let url = datasetDirectory.appendingPathComponent("manifest.json")
         let data = try Data(contentsOf: url)
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -1103,6 +1250,9 @@ final class Trainer: @unchecked Sendable {
             throw TrainingDataError.invalidTarget
         }
         let images = prefix.messages.last(where: { $0.isCapture })?.imagePaths ?? []
+        let turnType = calls.contains { call in
+            call.name == "mobile_use" && Self.mobileAction(call.argumentsJSON) == "critique"
+        } ? "critique" : "action"
         return TrainingExample(
             systemPrompt: entry.record.systemPrompt,
             messages: window,
@@ -1117,8 +1267,18 @@ final class Trainer: @unchecked Sendable {
             contentHash: entry.contentHash,
             admissionHash: entry.admissionHash,
             cohort: entry.cohort,
-            split: entry.split
+            split: entry.split,
+            turnType: turnType
         )
+    }
+
+    /// The action a stored mobile call names, or nil when its arguments are not
+    /// a mobile call.
+    private static func mobileAction(_ argumentsJSON: String) -> String? {
+        guard let data = argumentsJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else { return nil }
+        return object["action"] as? String
     }
 
     /// A step review marks each assistant batch as worth learning or not. A
@@ -1423,7 +1583,8 @@ final class Trainer: @unchecked Sendable {
         images: Int = 0,
         activeMemory: Int = 0,
         cacheMemory: Int = 0,
-        peakMemory: Int = 0
+        peakMemory: Int = 0,
+        turnType: String = "action"
     ) {
         lock.lock()
         latestState = state
@@ -1445,7 +1606,8 @@ final class Trainer: @unchecked Sendable {
             images: images,
             activeMemory: activeMemory,
             cacheMemory: cacheMemory,
-            peakMemory: peakMemory
+            peakMemory: peakMemory,
+            turnType: turnType
         )
         lock.unlock()
         onUpdate?(update)

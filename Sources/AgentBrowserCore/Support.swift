@@ -100,6 +100,18 @@ struct AgentSettings: Codable, Sendable {
     /// before the field existed still loads, and a session records the value
     /// it actually used in its manifest.
     var trainingLearningRate: Double? = nil
+    /// The LoRA rank a new session trains at. A resumed session keeps the rank
+    /// its checkpoint was written with, so the weights load.
+    var trainingRank: Int = 8
+    /// How many times a critique turn appears in one pass. The critique is one
+    /// turn among many action turns, and a loss over the whole mixture hides
+    /// it; the fit experiment raises its share here rather than by deleting
+    /// action examples.
+    var trainingCritiqueOversample: Int = 1
+    /// A frozen dataset to train from instead of collecting new runs. The fit
+    /// experiment uses it: the dataset carries the examples and their images,
+    /// so a root can be trained on a mixture it did not extract.
+    var trainingDataset: String? = nil
     var trainingBatchSize: Int = 1
     var checkpointEverySteps: Int = 20
     var candidateEvaluationRuns: Int = 8
@@ -117,7 +129,9 @@ struct AgentSettings: Codable, Sendable {
         case maxRepeatedStates, cellSizePoints, keepLowScoreCapturesDays
         case trainingEnabled, maxTrainingSteps, maxDataDirectoryMegabytes
         case maxConsecutiveDiscards, trainingSessionExamples, trainingPasses
-        case trainingLearningRate, trainingBatchSize, checkpointEverySteps
+        case trainingLearningRate, trainingRank, trainingCritiqueOversample
+        case trainingDataset
+        case trainingBatchSize, checkpointEverySteps
         case candidateEvaluationRuns, candidateMargin, candidateAssignmentProbability
     }
 
@@ -151,6 +165,11 @@ struct AgentSettings: Codable, Sendable {
         trainingPasses = try container.decodeIfPresent(Int.self, forKey: .trainingPasses) ?? 1
         trainingLearningRate =
             try container.decodeIfPresent(Double.self, forKey: .trainingLearningRate)
+        trainingRank = try container.decodeIfPresent(Int.self, forKey: .trainingRank) ?? 8
+        trainingCritiqueOversample =
+            try container.decodeIfPresent(Int.self, forKey: .trainingCritiqueOversample) ?? 1
+        trainingDataset =
+            try container.decodeIfPresent(String.self, forKey: .trainingDataset)
         trainingBatchSize =
             try container.decodeIfPresent(Int.self, forKey: .trainingBatchSize) ?? 1
         checkpointEverySteps =
@@ -217,6 +236,8 @@ struct AgentSettings: Codable, Sendable {
             ("maxConsecutiveDiscards", maxConsecutiveDiscards, 1),
             ("trainingSessionExamples", trainingSessionExamples, 1),
             ("trainingPasses", trainingPasses, 1),
+            ("trainingRank", trainingRank, 1),
+            ("trainingCritiqueOversample", trainingCritiqueOversample, 1),
             ("trainingBatchSize", trainingBatchSize, 1),
             ("checkpointEverySteps", checkpointEverySteps, 1),
             ("candidateEvaluationRuns", candidateEvaluationRuns, 1),
