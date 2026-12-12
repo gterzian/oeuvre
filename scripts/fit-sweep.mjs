@@ -109,7 +109,11 @@ writeFileSync(
     maxTrainingSteps: 600,
     modelDirectory: `${process.env.HOME}/Projects/Models/Qwen3.5-9B-4bit`,
     recentCaptures: 1,
-    thinkingEnabled: false,
+    // A session's generation prompt has to be a token prefix of the target's
+    // render, and only an open <think> block continues a target that carries
+    // reasoning. With it closed, every teacher-era turn and every future turn
+    // the model reasons through is refused, so the fit runs with it open.
+    thinkingEnabled: true,
     trainingBatchSize: 1,
     trainingCritiqueOversample: oversample,
     trainingEnabled: true,

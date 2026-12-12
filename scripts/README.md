@@ -59,8 +59,11 @@
 - `fit-sweep.mjs` prepares one fit-experiment root: it copies the frozen Round 0
   dataset into a fresh data directory, sets `trainingDataset` and the
   `trainingRank`, `trainingLearningRate`, `trainingPasses` and
-  `trainingCritiqueOversample` under test, then prints the launch command. One
-  root per setting; a trained root holds a candidate and is never reused.
+  `trainingCritiqueOversample` under test, then prints the launch command. It
+  writes `thinkingEnabled: true`, because only an open `<think>` block lets a
+  target that carries reasoning continue the generation prompt; the frozen
+  examples are think-free and train either way. One root per setting; a trained
+  root holds a candidate and is never reused.
 - `teacher.mjs` records a teacher run through the app's `Agent` domain.
   `start` creates the task, `act --file <call.json>` submits one `mobile_use`
   call with its grounded reasoning through the same pointer, result-line and

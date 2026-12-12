@@ -188,7 +188,14 @@ set that is 25 of the 47 examples, and every critique example is one of the 22
 that split both ways. Training-and-evaluation is
 gated on the critique turn's decision loss: if it has not fallen, the
 demonstrations were not fit and the evaluation would only repeat the baseline.
-The fit experiment sets `trainingRank`, `trainingLearningRate`,
+
+The session's generation prompt must be a token prefix of the target's render.
+With `thinkingEnabled: false` the template closes an empty `<think>` block, so
+a target that carries reasoning cannot continue it and the session is refused;
+with it on the block stays open and both shapes continue. A fit root therefore
+runs with thinking on — the frozen examples are think-free and train either
+way, while the teacher-era turns and anything the model reasons through are
+usable only there. The fit experiment sets `trainingRank`, `trainingLearningRate`,
 `trainingPasses` and `trainingCritiqueOversample` in `settings.json`; a
 critique turn is repeated in place by the oversample and the step log carries
 `type=critique`, so its loss is read apart from the action loss it shares a
