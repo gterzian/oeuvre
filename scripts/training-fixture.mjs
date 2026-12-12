@@ -9,6 +9,12 @@
 // the prompt and the target are the harness's, and only the repetition is
 // invented.
 //
+// The copied turn has to continue the session's generation prompt: a session
+// with thinking disabled opens an empty <think> block, so a target that carries
+// reasoning cannot follow it and the trainer refuses the example. The fixture
+// picks a source that matches the settings' thinking flag and refuses a turn
+// that does not, rather than write a root that dies at step 0.
+//
 // It writes to its own data directory. Nothing here may enter the pool a real
 // session trains from, and an adapter it produces is a fixture artifact, not a
 // candidate: its rating records "synthetic": true, which keeps it out of the
@@ -18,9 +24,10 @@
 //   node scripts/training-fixture.mjs [--data-dir <dir>] [--source <trajectory>]
 //     [--count N] [--step K] [--settings <settings.json>]
 //
-// The default source is the first teacher trajectory in the repository's data
-// directory, because its targets carry the <think> block; `--step 1` uses the
-// first assistant turn, whose window is just the task and the initial capture.
+// The default source is the first trajectory in the repository's data
+// directory whose turn at `--step` continues the generation prompt the given
+// settings produce; `--step 1` uses the first assistant turn, whose window is
+// just the task and the initial capture.
 
 import { cp, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
@@ -63,9 +70,21 @@ async function exists(path) {
   }
 }
 
-/// The first trajectory whose record is a teacher run with a tool-call turn and
-/// its captures on disk.
-async function defaultSource() {
+/// The indices of the assistant turns that carry a tool call.
+function toolCallTurns(record) {
+  const turns = [];
+  for (let index = 0; index < record.messages.length; index += 1) {
+    const message = record.messages[index];
+    if (message.role === "assistant" && (message.toolCalls ?? []).length > 0) {
+      turns.push(index);
+    }
+  }
+  return turns;
+}
+
+/// The first trajectory with a tool-call turn at `turnIndex`, captures on disk
+/// in its window, and a target the session's template can continue.
+async function defaultSource(turnIndex, thinkingEnabled) {
   const trajectories = join(repo, ".data/trajectories");
   const names = (await readdir(trajectories, { withFileTypes: true }))
     .filter((entry) => entry.isDirectory())
@@ -79,10 +98,14 @@ async function defaultSource() {
     } catch {
       continue;
     }
-    const hasTurn = (record.messages ?? []).some(
-      (message) => message.role === "assistant" && (message.toolCalls ?? []).length > 0
-    );
-    if (record.teacher && hasTurn && (await exists(join(directory, "captures")))) {
+    const turns = toolCallTurns(record);
+    const turn = turns[turnIndex - 1];
+    if (turn === undefined) continue;
+    const target = record.messages[turn];
+    if (!thinkingEnabled && (target.thinking ?? "").trim() !== "") continue;
+    const window = record.messages.slice(0, turn);
+    if (!window.some((message) => (message.imagePaths ?? []).length > 0)) continue;
+    if (await exists(join(directory, "captures"))) {
       return directory;
     }
   }
@@ -94,18 +117,6 @@ const dataDir = resolve(String(options.get("data-dir") ?? join(repo, ".data/smok
 const count = Math.max(1, Number(options.get("count") ?? 4));
 const turnIndex = Math.max(1, Number(options.get("step") ?? 1));
 const settingsPath = resolve(String(options.get("settings") ?? join(repo, ".data/settings.json")));
-const source = options.get("source")
-  ? resolve(String(options.get("source")))
-  : await defaultSource();
-
-if (!source) {
-  console.error(
-    "No source trajectory. Pass --source <trajectory directory> holding a teacher conversation.json and captures/."
-  );
-  process.exit(2);
-}
-
-const sourceRecord = await readJSON(join(source, "conversation.json"));
 let settings;
 try {
   settings = await readJSON(settingsPath);
@@ -113,14 +124,24 @@ try {
   console.error(`No settings at ${settingsPath}; pass --settings with an app settings.json.`);
   process.exit(2);
 }
+const thinkingEnabled = settings.thinkingEnabled === true;
+const source = options.get("source")
+  ? resolve(String(options.get("source")))
+  : await defaultSource(turnIndex, thinkingEnabled);
 
-const turns = [];
-for (let index = 0; index < sourceRecord.messages.length; index += 1) {
-  const message = sourceRecord.messages[index];
-  if (message.role === "assistant" && (message.toolCalls ?? []).length > 0) {
-    turns.push(index);
-  }
+if (!source) {
+  console.error(
+    "No source trajectory. Pass --source <trajectory directory> holding a conversation.json and captures/, "
+      + `with a tool-call turn ${turnIndex} whose window carries a capture${
+        thinkingEnabled ? "" : " and whose target carries no reasoning"
+      }.`
+  );
+  process.exit(2);
 }
+
+const sourceRecord = await readJSON(join(source, "conversation.json"));
+
+const turns = toolCallTurns(sourceRecord);
 const turn = turns[turnIndex - 1];
 if (turn === undefined) {
   console.error(`${basename(source)} has ${turns.length} tool-call turns, not ${turnIndex}.`);
@@ -129,6 +150,15 @@ if (turn === undefined) {
 
 const window = sourceRecord.messages.slice(0, turn);
 const target = sourceRecord.messages[turn];
+if (!thinkingEnabled && (target.thinking ?? "").trim() !== "") {
+  console.error(
+    `The target of turn ${turnIndex} in ${basename(source)} carries a <think> block, and ${settingsPath} `
+      + "disables thinking: the generation prompt opens an empty <think> block, so this target does not "
+      + "continue it and the trainer would refuse the example. Pass --settings with thinkingEnabled true, "
+      + "or a --source and --step naming a turn whose target carries no reasoning."
+  );
+  process.exit(2);
+}
 const capturePaths = window.flatMap((message) => message.imagePaths ?? []);
 if (capturePaths.length === 0) {
   console.error(`The window before turn ${turnIndex} of ${basename(source)} carries no capture.`);
@@ -194,7 +224,7 @@ for (let index = 0; index < count; index += 1) {
         step: target.step ?? 1,
         landed: true,
         train: true,
-        reason: "Synthetic training fixture copied from a real teacher turn.",
+        reason: "Synthetic training fixture copied from a real turn.",
       },
     ],
   });

@@ -31,8 +31,11 @@
   copies of one real assistant turn, so a change to the training step can be
   exercised on a few examples before a teacher set. Every step then presents
   the same window and target, which makes the loss and `peak=` comparable
-  across steps; its ratings record `"synthetic": true` and it never writes
-  into the pool a real session trains from.
+  across steps. The copied turn has to continue the session's generation
+  prompt: the settings' `thinkingEnabled` decides whether the template opens a
+  `<think>` block, so the fixture takes a target matching that flag and refuses
+  a source whose target does not. Its ratings record `"synthetic": true` and it
+  never writes into the pool a real session trains from.
 - `run-suite.mjs` requires a separate, trainer-disabled data directory. It
   binds every attempt to an immutable run identity, publishes the cohort
   manifest as each run earns an identity — `verify --strict` checks a run's

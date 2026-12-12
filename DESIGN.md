@@ -181,7 +181,11 @@ splits the loss by turn type — action turns against critique turns — and
 inside a turn by decision and prose: the trainer renders the target once more
 with its tool call removed, brackets the tokens the call adds between the two
 renders' first and last difference, and reports `decision=` and `prose=` with
-each part's token count from the same forward pass. Training-and-evaluation is
+each part's token count from the same forward pass. A turn whose target text is
+empty has nothing to separate from its call — the call's tokens are the whole
+loss — so it reports `decision=` alone, with no `prose=`. In the frozen Round 0
+set that is 25 of the 47 examples, and every critique example is one of the 22
+that split both ways. Training-and-evaluation is
 gated on the critique turn's decision loss: if it has not fallen, the
 demonstrations were not fit and the evaluation would only repeat the baseline.
 The fit experiment sets `trainingRank`, `trainingLearningRate`,

@@ -728,11 +728,14 @@ extension ModelRuntime {
         // The decision and the prose are two means over the same per-token
         // loss, so the split costs no extra pass. `valueAndGrad`
         // differentiates the first output only, so the update stays the whole
-        // turn's mean and the two subsets ride along as stopped values.
+        // turn's mean and the two subsets ride along as stopped values. A
+        // target that carries no prose leaves the whole turn to the call, so
+        // the step reports the decision's mean and no prose mean rather than
+        // hiding both.
         var decisionMask: MLXArray?
         let decisionTokenCount = parts?.tokenCount ?? 0
-        let proseTokenCount = boundary.labelCount - decisionTokenCount
-        if let parts, decisionTokenCount > 0, proseTokenCount > 0 {
+        let proseTokenCount = max(0, boundary.labelCount - decisionTokenCount)
+        if let parts, decisionTokenCount > 0 {
             var weights = [Float](repeating: 0, count: boundary.labelCount)
             let start = parts.decisionStart - boundary.promptEnd
             for index in start ..< (start + decisionTokenCount) {
@@ -756,9 +759,12 @@ extension ModelRuntime {
             )
             let loss = perToken.sum() / MLXArray(Float(positionCount))
             guard let decisionMask else { return [loss] }
+            let decisionMean =
+                (perToken * decisionMask).sum() / MLXArray(Float(decisionTokenCount))
+            guard proseTokenCount > 0 else { return [loss, decisionMean] }
             return [
                 loss,
-                (perToken * decisionMask).sum() / MLXArray(Float(decisionTokenCount)),
+                decisionMean,
                 (perToken * (1 - decisionMask)).sum() / MLXArray(Float(proseTokenCount)),
             ]
         }
@@ -770,7 +776,7 @@ extension ModelRuntime {
             decisionLoss: values.count > 1 ? values[1].item(Float.self) : nil,
             decisionTokens: decisionMask == nil ? 0 : decisionTokenCount,
             proseLoss: values.count > 2 ? values[2].item(Float.self) : nil,
-            proseTokens: decisionMask == nil ? 0 : proseTokenCount
+            proseTokens: values.count > 2 ? proseTokenCount : 0
         )
     }
 }

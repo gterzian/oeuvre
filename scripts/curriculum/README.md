@@ -168,7 +168,9 @@ work that follows:
   tokens, with the token counts beside them. Prose has an entropy floor, so a
   turn mean that stays up after `decision=` has fallen is the text floor, not
   an unlearned decision. A turn whose renders share no boundary is logged
-  whole: the split is skipped rather than guessed.
+  whole: the split is skipped rather than guessed. A target with no prose logs
+  `decision=` alone, without `prose=`: 25 of the frozen set's 47 examples are
+  that shape, and all 9 critique examples are among the 22 that split both ways.
 - **Two-sided supervision.** A review-mode run that *completes* a clear page is
   the negative half of the critique decision. `review.mjs` writes it
   `trainingAllowed: false` as test evidence today, so the mixture contains only
