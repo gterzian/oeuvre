@@ -163,10 +163,12 @@ work that follows:
   on the critique turn's loss, read from the `type=critique` steps, not on
   behaviour: a mixture with no negative example cannot demonstrate restraint,
   only whether the decision can be fit at all.
-- **Split the loss by turn type**, and by decision and text within a critique
-  turn if the turn-type split shows the decision is learned while the prose
-  floor holds the mean up. Prose has an entropy floor, so one number over the
-  whole turn cannot say what was learned.
+- **Split the loss by turn type**, and by decision and prose within a turn.
+  The step log carries `decision=` and `prose=`, each the mean of its own
+  tokens, with the token counts beside them. Prose has an entropy floor, so a
+  turn mean that stays up after `decision=` has fallen is the text floor, not
+  an unlearned decision. A turn whose renders share no boundary is logged
+  whole: the split is skipped rather than guessed.
 - **Two-sided supervision.** A review-mode run that *completes* a clear page is
   the negative half of the critique decision. `review.mjs` writes it
   `trainingAllowed: false` as test evidence today, so the mixture contains only

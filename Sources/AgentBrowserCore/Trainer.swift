@@ -86,6 +86,14 @@ struct TrainerUpdate: Sendable {
     /// The trained turn's type, so the step log separates the critique loss
     /// from the action loss it shares a mean with.
     var turnType: String = "action"
+    /// The last step's loss over the turn's tool call and over its prose, when
+    /// the target's call could be separated from the text around it. The call
+    /// is the decision; the prose carries an entropy floor that holds the turn
+    /// mean up after the decision has been learned.
+    var decisionLoss: Float?
+    var decisionTokens: Int = 0
+    var proseLoss: Float?
+    var proseTokens: Int = 0
 }
 
 /// Watches the trajectories directory and turns rated runs into examples. A
@@ -573,7 +581,11 @@ final class Trainer: @unchecked Sendable {
                         activeMemory: update.activeMemory,
                         cacheMemory: update.cacheMemory,
                         peakMemory: update.peakMemory,
-                        turnType: update.turnType
+                        turnType: update.turnType,
+                        decisionLoss: update.decisionLoss,
+                        decisionTokens: update.decisionTokens,
+                        proseLoss: update.proseLoss,
+                        proseTokens: update.proseTokens
                     )
                 }
             )
@@ -1584,7 +1596,11 @@ final class Trainer: @unchecked Sendable {
         activeMemory: Int = 0,
         cacheMemory: Int = 0,
         peakMemory: Int = 0,
-        turnType: String = "action"
+        turnType: String = "action",
+        decisionLoss: Float? = nil,
+        decisionTokens: Int = 0,
+        proseLoss: Float? = nil,
+        proseTokens: Int = 0
     ) {
         lock.lock()
         latestState = state
@@ -1607,7 +1623,11 @@ final class Trainer: @unchecked Sendable {
             activeMemory: activeMemory,
             cacheMemory: cacheMemory,
             peakMemory: peakMemory,
-            turnType: turnType
+            turnType: turnType,
+            decisionLoss: decisionLoss,
+            decisionTokens: decisionTokens,
+            proseLoss: proseLoss,
+            proseTokens: proseTokens
         )
         lock.unlock()
         onUpdate?(update)

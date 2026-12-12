@@ -36,6 +36,65 @@ final class TrainingTests: XCTestCase {
         )
     }
 
+    func testTargetPartsBracketTheToolCallWhenItFollowsTheProse() {
+        // Two prompt tokens, three target tokens of prose, then the call.
+        let full: [Int32] = [0, 1, 100, 101, 102, 5, 6]
+        let prose: [Int32] = [0, 1, 100, 5, 6]
+        let boundary = TrainingTargetBoundary(promptEnd: 2, targetEnd: 7)
+
+        let parts = TrainingTargetParts.resolve(
+            full: full,
+            prose: prose,
+            target: boundary
+        )
+
+        XCTAssertEqual(parts, TrainingTargetParts(decisionStart: 3, decisionEnd: 5))
+        XCTAssertEqual(parts?.tokenCount, 2)
+    }
+
+    func testTargetPartsBracketTheToolCallWhenItPrecedesTheProse() {
+        let full: [Int32] = [0, 1, 100, 101, 5, 6]
+        let prose: [Int32] = [0, 1, 5, 6]
+        let boundary = TrainingTargetBoundary(promptEnd: 2, targetEnd: 6)
+
+        let parts = TrainingTargetParts.resolve(
+            full: full,
+            prose: prose,
+            target: boundary
+        )
+
+        XCTAssertEqual(parts, TrainingTargetParts(decisionStart: 2, decisionEnd: 4))
+    }
+
+    func testTargetPartsAreNilWhenTheRendersShareEveryToken() {
+        let tokens: [Int32] = [0, 1, 100, 101, 5, 6]
+        let boundary = TrainingTargetBoundary(promptEnd: 2, targetEnd: 6)
+
+        XCTAssertNil(
+            TrainingTargetParts.resolve(
+                full: tokens,
+                prose: tokens,
+                target: boundary
+            )
+        )
+    }
+
+    func testTargetPartsNeverLeaveTheTargetTurn() {
+        // A prose render that shares only the prompt with the full one cannot
+        // bracket a call, so the turn is reported whole rather than guessed.
+        let full: [Int32] = [0, 1, 100, 101, 5, 6]
+        let prose: [Int32] = [0, 1, 7, 8, 9]
+        let boundary = TrainingTargetBoundary(promptEnd: 2, targetEnd: 6)
+
+        let parts = TrainingTargetParts.resolve(
+            full: full,
+            prose: prose,
+            target: boundary
+        )
+
+        XCTAssertEqual(parts, TrainingTargetParts(decisionStart: 2, decisionEnd: 6))
+    }
+
     func testDatasetHashIsStableAndOrderSensitive() {
         let hashes = [
             "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

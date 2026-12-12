@@ -436,6 +436,14 @@ final class AgentService {
             var line = "trainer \(update.state) step=\(update.step) loss=\(mean) step_loss=\(stepLoss) elapsed=\(String(format: "%.1f", update.elapsed))s"
             if update.state == "training" {
                 line += " type=\(update.turnType) tokens=\(update.tokens) turn=\(update.turn) images=\(update.images)"
+                if let decisionLoss = update.decisionLoss {
+                    let decision = String(format: "%.4f", decisionLoss)
+                    line += " decision=\(decision) decision_tokens=\(update.decisionTokens)"
+                }
+                if let proseLoss = update.proseLoss {
+                    let prose = String(format: "%.4f", proseLoss)
+                    line += " prose=\(prose) prose_tokens=\(update.proseTokens)"
+                }
                 line += " active=\(update.activeMemory / 1_048_576)MB"
                 line += " cache=\(update.cacheMemory / 1_048_576)MB"
                 line += " peak=\(update.peakMemory / 1_048_576)MB"

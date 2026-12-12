@@ -9,8 +9,8 @@ end-to-end checks are the skills in `.agents/skills/`.
   navigation scope, budget and adapter contracts; `MobileContractTests.swift`
   covers the `mobile_use` argument reader, the 999-point map, and the
   screenshot-on-the-tool-message window rule; `TrainingTests.swift` covers
-  dataset hashing, training target boundaries, and the Adam and MLX random state
-  a resume restores; `PreparedInputSplittingTests.swift` covers the carve that
+  dataset hashing, training target boundaries and the decision/prose span, and
+  the Adam and MLX random state a resume restores; `PreparedInputSplittingTests.swift` covers the carve that
   decides whether a warm prompt cache can be extended, including every boundary
   it has to refuse.
 - `TrainingEvaluationTests.mjs` covers the script side with the Node test

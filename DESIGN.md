@@ -177,15 +177,18 @@ shape, and resumes from a checkpoint only when they match.
 A critique turn contains two kinds of token: the decision to call the action
 and the free prose of the report. Prose has an entropy floor, so one loss over
 the whole turn cannot say whether the decision was learned. The session log
-splits the loss by turn type — action turns against critique turns — and the
-next refinement, if it is needed, splits the critique turn's decision tokens
-from its text tokens. Training-and-evaluation is gated on the critique turn's
-loss: if it has not fallen, the demonstrations were not fit and the evaluation
-would only repeat the baseline. The fit experiment sets `trainingRank`,
-`trainingLearningRate`, `trainingPasses` and `trainingCritiqueOversample` in
-`settings.json`; a critique turn is repeated in place by the oversample and the
-step log carries `type=critique`, so its loss is read apart from the action
-loss it shares a session with.
+splits the loss by turn type — action turns against critique turns — and
+inside a turn by decision and prose: the trainer renders the target once more
+with its tool call removed, brackets the tokens the call adds between the two
+renders' first and last difference, and reports `decision=` and `prose=` with
+each part's token count from the same forward pass. Training-and-evaluation is
+gated on the critique turn's decision loss: if it has not fallen, the
+demonstrations were not fit and the evaluation would only repeat the baseline.
+The fit experiment sets `trainingRank`, `trainingLearningRate`,
+`trainingPasses` and `trainingCritiqueOversample` in `settings.json`; a
+critique turn is repeated in place by the oversample and the step log carries
+`type=critique`, so its loss is read apart from the action loss it shares a
+session with.
 
 The base snapshot is read only. A LoRA adapter is a few megabytes beside the
 trajectories. `trainingBatchSize` remains 1 until real gradient accumulation

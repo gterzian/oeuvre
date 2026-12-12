@@ -33,6 +33,20 @@ public struct TrainingExample: @unchecked Sendable {
     /// the action loss it sits beside.
     public var turnType: String
 
+    /// The same assistant turn with its tool call removed. A render of it
+    /// shares the turn's prose with the full render, so the tokens the call
+    /// adds are the decision the loss has to learn; the rest is prose with an
+    /// entropy floor.
+    public var proseTarget: Chat.Message {
+        Chat.Message(
+            role: target.role,
+            content: target.content,
+            images: target.images,
+            videos: target.videos,
+            audios: target.audios
+        )
+    }
+
     public init(
         systemPrompt: String,
         messages: [Chat.Message],
@@ -164,12 +178,52 @@ struct TrainingTargetBoundary: Equatable {
     }
 }
 
+/// The span of a target turn's tool call, found from the render of the same
+/// turn without it. Both renders share the turn's prose on either side of the
+/// call, so the first and last differing tokens bracket the decision.
+struct TrainingTargetParts: Equatable {
+    var decisionStart: Int
+    var decisionEnd: Int
+
+    /// A turn whose prose and full renders share no boundary yields nil: the
+    /// template separated the call in a way this comparison cannot name, and
+    /// the step log reports the whole turn rather than an invented split.
+    static func resolve(
+        full: [Int32],
+        prose: [Int32],
+        target: TrainingTargetBoundary
+    ) -> Self? {
+        let shared = min(full.count, prose.count)
+        var prefix = 0
+        while prefix < shared, full[prefix] == prose[prefix] { prefix += 1 }
+        var suffix = 0
+        while suffix < shared - prefix,
+              full[full.count - 1 - suffix] == prose[prose.count - 1 - suffix]
+        {
+            suffix += 1
+        }
+        let start = max(target.promptEnd, min(prefix, target.targetEnd))
+        let end = max(start, min(target.targetEnd, full.count - suffix))
+        guard end > start else { return nil }
+        return Self(decisionStart: start, decisionEnd: end)
+    }
+
+    var tokenCount: Int { decisionEnd - decisionStart }
+}
+
 public struct TrainingUpdate: Sendable {
     public var step: Int
     /// The running mean over the session's steps.
     public var loss: Float
     /// This step's own loss, before it joins the running mean.
     public var stepLoss: Float = 0
+    /// The turn's loss over the tool call and over the prose around it, each
+    /// the mean of its own tokens. A critique's floor is the prose entropy
+    /// floor; only the call's number says whether the decision was learned.
+    public var decisionLoss: Float?
+    public var decisionTokens: Int = 0
+    public var proseLoss: Float?
+    public var proseTokens: Int = 0
     public var checkpoint: URL?
     /// The prepared sequence's length and image count, and MLX's memory
     /// counters after the step. `tokens` is the whole window the example
@@ -300,6 +354,19 @@ extension ModelRuntime {
                         prompt: promptRendered,
                         full: renderedTokens
                     )
+                    let proseInput = try await context.processor.prepare(
+                        input: UserInput(
+                            chat: promptMessages + [example.proseTarget],
+                            processing: imageProcessing,
+                            tools: configuration.tools,
+                            additionalContext: ["enable_thinking": configuration.thinking])
+                    )
+                    let proseRendered: [Int32] = proseInput.text.tokens.asArray(Int32.self)
+                    let parts = TrainingTargetParts.resolve(
+                        full: renderedTokens,
+                        prose: proseRendered,
+                        target: boundary
+                    )
                     let labels = fullTokens[0..., boundary.promptEnd ..< boundary.targetEnd]
                     let contextInput = LMInput(
                         text: .init(
@@ -308,14 +375,17 @@ extension ModelRuntime {
                         image: promptInput.image,
                         video: promptInput.video
                     )
-                    let lossValue = try Self.trainingStep(
+                    let losses = try Self.trainingStep(
                         model: model,
                         optimizer: optimizer,
                         context: contextInput,
                         inputs: fullTokens[0..., boundary.inputStart ..< boundary.inputEnd],
-                        labels: labels
+                        labels: labels,
+                        parts: parts,
+                        boundary: boundary
                     )
-                    guard let lossValue else { continue }
+                    guard let losses else { continue }
+                    let lossValue = losses.loss
                     guard lossValue.isFinite else { throw TrainError.lossIsNotFinite }
                     totalLoss += lossValue
                     lossCount += 1
@@ -340,6 +410,10 @@ extension ModelRuntime {
                         step: step,
                         loss: lossCount > 0 ? totalLoss / Float(lossCount) : 0,
                         stepLoss: lossValue,
+                        decisionLoss: losses.decisionLoss,
+                        decisionTokens: losses.decisionTokens,
+                        proseLoss: losses.proseLoss,
+                        proseTokens: losses.proseTokens,
                         checkpoint: checkpoint,
                         tokens: renderedTokens.count,
                         turn: labels.dim(-1),
@@ -589,15 +663,19 @@ extension ModelRuntime {
         optimizer: Adam,
         context: LMInput,
         inputs: MLXArray,
-        labels: MLXArray
-    ) throws -> Float? {
+        labels: MLXArray,
+        parts: TrainingTargetParts?,
+        boundary: TrainingTargetBoundary
+    ) throws -> TrainingStepLosses? {
         try withError {
             try trainingStepUnchecked(
                 model: model,
                 optimizer: optimizer,
                 context: context,
                 inputs: inputs,
-                labels: labels
+                labels: labels,
+                parts: parts,
+                boundary: boundary
             )
         }
     }
@@ -607,8 +685,10 @@ extension ModelRuntime {
         optimizer: Adam,
         context: LMInput,
         inputs: MLXArray,
-        labels: MLXArray
-    ) throws -> Float? {
+        labels: MLXArray,
+        parts: TrainingTargetParts?,
+        boundary: TrainingTargetBoundary
+    ) throws -> TrainingStepLosses? {
         guard let languageModel = model as? any LanguageModel else {
             throw TrainError.modelIsNotLanguageModel
         }
@@ -644,6 +724,22 @@ extension ModelRuntime {
         // bound by submission rather than by the GPU. Against the prefilled
         // cache the batched forward computes the same per-position logits,
         // and the loss is the mean over its positions.
+        //
+        // The decision and the prose are two means over the same per-token
+        // loss, so the split costs no extra pass. `valueAndGrad`
+        // differentiates the first output only, so the update stays the whole
+        // turn's mean and the two subsets ride along as stopped values.
+        var decisionMask: MLXArray?
+        let decisionTokenCount = parts?.tokenCount ?? 0
+        let proseTokenCount = boundary.labelCount - decisionTokenCount
+        if let parts, decisionTokenCount > 0, proseTokenCount > 0 {
+            var weights = [Float](repeating: 0, count: boundary.labelCount)
+            let start = parts.decisionStart - boundary.promptEnd
+            for index in start ..< (start + decisionTokenCount) {
+                weights[index] = 1
+            }
+            decisionMask = MLXArray(weights)
+        }
         let lossAndGrad = valueAndGrad(model: model) { model, arguments in
             guard let languageModel = model as? any LanguageModel else {
                 return [MLXArray(Float(0))]
@@ -653,19 +749,40 @@ extension ModelRuntime {
                 cache: cache,
                 state: contextState
             )
+            let perToken = crossEntropy(
+                logits: output.logits,
+                targets: arguments[1],
+                reduction: .none
+            )
+            let loss = perToken.sum() / MLXArray(Float(positionCount))
+            guard let decisionMask else { return [loss] }
             return [
-                crossEntropy(
-                    logits: output.logits,
-                    targets: arguments[1],
-                    reduction: .sum
-                ) / MLXArray(Float(positionCount))
+                loss,
+                (perToken * decisionMask).sum() / MLXArray(Float(decisionTokenCount)),
+                (perToken * (1 - decisionMask)).sum() / MLXArray(Float(proseTokenCount)),
             ]
         }
         let (values, gradients) = lossAndGrad(model, [inputs, labels])
         optimizer.update(model: model, gradients: gradients)
-        eval(model, optimizer, values[0])
-        return values[0].item(Float.self)
+        eval(model, optimizer, values)
+        return TrainingStepLosses(
+            loss: values[0].item(Float.self),
+            decisionLoss: values.count > 1 ? values[1].item(Float.self) : nil,
+            decisionTokens: decisionMask == nil ? 0 : decisionTokenCount,
+            proseLoss: values.count > 2 ? values[2].item(Float.self) : nil,
+            proseTokens: decisionMask == nil ? 0 : proseTokenCount
+        )
     }
+}
+
+/// One step's loss and its decision/prose split, when the target's tool call
+/// could be separated from the prose around it.
+struct TrainingStepLosses {
+    var loss: Float
+    var decisionLoss: Float?
+    var decisionTokens: Int
+    var proseLoss: Float?
+    var proseTokens: Int
 }
 
 enum TrainError: Error, LocalizedError {

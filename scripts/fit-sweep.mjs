@@ -133,5 +133,5 @@ console.log(`  AGENT_BROWSER_DATA_DIR=${root} \\`);
 console.log("  AGENT_BROWSER_MODEL=$HOME/Projects/Models/Qwen3.5-9B-4bit \\");
 console.log("    scripts/run-app-test.sh --cdp-full-access");
 console.log("");
-console.log(`Watch ${join(root, "app.log")} for "step=", "type=", "step_loss=" and`);
+console.log(`Watch ${join(root, "app.log")} for "step=", "type=", "step_loss=", "decision=" and`);
 console.log('"Candidate adapter ready for evaluation."');
