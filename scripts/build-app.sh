@@ -2,6 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# The bundle is deleted and rebuilt, and a running app executes its own copy:
+# stop every instance first so a build never pulls the binary out from under a
+# session that is still using it.
+scripts/stop-app.sh
+sleep 1
+
 scripts/setup.sh
 rm -f .build/out/Products/Release/agent-browser
 swift build -c release ${SWIFT_BUILD_FLAGS:-}

@@ -156,8 +156,20 @@ function install(task) {
   // A probe is written from code, like the page bank, so the suite installs it
   // into any evaluation root without a prepared copy in the repository.
   if (task.probe) {
+    // The saved-page probe names the directory it installs: the page is part of
+    // the suite's identity, so two runs of one suite hash meet the same page.
+    let snapshotRoot = null;
+    if (task.probe === "snapshot") {
+      if (!task.snapshot) {
+        throw new Error(`Task ${task.environment} installs the snapshot probe but names no snapshot.`);
+      }
+      snapshotRoot = resolve(repoRoot, task.snapshot);
+      if (!snapshotRoot.startsWith(`${repoRoot}/`)) {
+        throw new Error(`The probe snapshot is outside the repository: ${task.snapshot}`);
+      }
+    }
     writeProbe(environment, task.probe, {
-      snapshotRoot: process.env.AGENT_BROWSER_PROBE_SNAPSHOT,
+      snapshotRoot,
       task: task.task,
     });
   } else {
@@ -264,10 +276,12 @@ function retentionSummary() {
       ? Math.max(...probe.runs.map((run) => run.turnCount ?? 0))
       : null;
     const passRate = probe.total ? probe.passed / probe.total : 0;
+    // A timed-out run reports no turn count, so the turn threshold cannot see
+    // it: the run did not finish inside the task's budget, which is a failure
+    // of the probe whatever the three other runs did.
+    const timedOut = probe.runs.filter((run) => run.timedOut === true).length;
     const failures = [];
-    if (probe.skipped) {
-      failures.push(probe.skipReason ?? "skipped");
-    } else if (!reference) {
+    if (!reference) {
       failures.push("the reference table has no entry");
     } else {
       if (maxHallucinations === null) {
@@ -280,14 +294,18 @@ function retentionSummary() {
       if (maxTurns !== null && maxTurns > (reference.maxTurns ?? 0) + maxExtraTurns) {
         failures.push(`turns ${maxTurns} exceed base ${reference.maxTurns ?? 0} + ${maxExtraTurns}`);
       }
-      if ((reference.passRate ?? 0) > 0 && passRate === 0) {
-        failures.push("base completed the probe and this run did not");
+      if (timedOut > 0) {
+        failures.push(`${timedOut} of ${probe.runs.length} runs timed out`);
+      }
+      if (passRate < (reference.passRate ?? 0)) {
+        failures.push(
+          `pass rate ${passRate.toFixed(2)} is below base ${(reference.passRate ?? 0).toFixed(2)}`
+        );
       }
     }
     return {
       id: probe.id,
       environment: probe.environment,
-      skipped: probe.skipped,
       passed: probe.passed,
       total: probe.total,
       passRate,
@@ -298,12 +316,18 @@ function retentionSummary() {
       holds: failures.length === 0,
     };
   });
+  // A run narrowed with `--only` skips the other probes instead of skipping
+  // them inside a row, so a subset would otherwise report itself as holding.
+  const expected = suite.tasks.filter((task) => task.probe).length;
+  const partial = rows.length < expected;
   return {
     suite: suite.retention.suite ?? suite.name ?? null,
     maxExtraTurns,
     measured: retentionReference?.probes ? Object.keys(retentionReference.probes).length : 0,
     probes: rows,
-    holds: rows.length > 0 && rows.every((row) => row.holds),
+    expected,
+    partial,
+    holds: rows.length > 0 && !partial && rows.every((row) => row.holds),
   };
 }
 
@@ -412,8 +436,6 @@ for (const task of suite.tasks ?? []) {
     mode,
     reviewClass: task.reviewClass ?? null,
     probe: task.probe ?? null,
-    skipped: false,
-    skipReason: null,
     runs: taskRuns,
     passed: 0,
     completed: 0,
@@ -422,15 +444,6 @@ for (const task of suite.tasks ?? []) {
     total: 0,
   };
   results.push(taskResult);
-  // A probe whose page has not been supplied is recorded as skipped, not
-  // dropped: the report names the gap, and the other probes still run.
-  if (task.requiresEnv && !process.env[task.requiresEnv]) {
-    taskResult.skipped = true;
-    taskResult.skipReason = `${task.requiresEnv} is not set`;
-    console.log(`[${task.environment}] skipped: ${taskResult.skipReason}`);
-    persist("collecting");
-    continue;
-  }
   const expectedTaskHash = install(task);
   taskResult.taskHash = expectedTaskHash;
 
@@ -608,7 +621,8 @@ if (final.retention) {
   }
   console.log(
     `retention: ${final.retention.holds ? "holds" : "does not hold"} `
-      + `(${final.retention.measured} base probes recorded)`
+      + `(${final.retention.probes.length} of ${final.retention.expected} probes measured, `
+      + `${final.retention.measured} base probes recorded)`
   );
 }
 console.log(`adapter=${adapter}`);

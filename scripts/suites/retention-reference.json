@@ -4,7 +4,7 @@
   "baseSuiteRunID": "63b028df-a466-4695-85f7-f102aa1f2588",
   "textFieldRunID": "c7bb0cf8-755d-4963-b92c-65cac811727a",
   "runsPerProbe": 4,
-  "note": "Filled from the base run of retention-1 with the prompt-state fallback in place; probe-text-field was re-measured alone after a missed Agent.taskFinished event spoilt its fourth attempt (c7bb0cf8). A probe's maxTurns and maxHallucinations are the worst its base runs produced; a candidate may add maxExtraTurns turns (set by the suite) and must not exceed either count.",
+  "note": "Filled from the base run of retention-1 with the prompt-state fallback in place; probe-text-field was re-measured alone after a missed Agent.taskFinished event spoilt its fourth attempt (c7bb0cf8), and probe-snapshot with `--only` (6eb6db60) when the saved page became part of the suite. A probe's maxTurns and maxHallucinations are the worst its base runs produced; a candidate may add maxExtraTurns turns (set by the suite) and must not exceed either count.",
   "probes": {
     "probe-one-button": {
       "runs": 4,
@@ -34,6 +34,12 @@
       "runs": 4,
       "passRate": 1,
       "maxTurns": 3,
+      "maxHallucinations": 0
+    },
+    "probe-snapshot": {
+      "runs": 4,
+      "passRate": 1,
+      "maxTurns": 4,
       "maxHallucinations": 0
     }
   }

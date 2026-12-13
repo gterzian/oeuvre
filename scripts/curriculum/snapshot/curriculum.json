@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "name": "probe-snapshot",
+  "split": "test",
+  "family": "probe",
+  "layout": "snapshot",
+  "theme": "light",
+  "task": "Start a 40 minute session.",
+  "reviewClass": "clear",
+  "handwritten": true
+}

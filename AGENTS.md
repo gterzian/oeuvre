@@ -72,7 +72,12 @@ improvise, when a skill cannot run.
   that, because the write is made by a service on the app's behalf. Give the
   person the exact launch command, wait for it, then confirm `cdp-auth.json`
   and the app log before driving it. A long run is detached and polled, not
-  held in one command.
+  held in one command. One launch serves every root: the skills ask the running
+  app for the data directory they need over `Agent.setDataDirectory`, so the
+  app is relaunched only when the binary changes.
+- A build stops the app first. `build-app.sh` replaces the bundle a running
+  process is executing, so it kills every instance before it deletes `dist/`;
+  a build therefore always ends with one relaunch by the person, never more.
 - A change to the training step is checked on `scripts/training-fixture.mjs`
   before a teacher set. Its examples are one real turn repeated, so a step's
   loss, `turn=` and `peak=` read as facts about the step rather than about the

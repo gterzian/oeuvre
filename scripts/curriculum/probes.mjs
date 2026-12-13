@@ -7,12 +7,14 @@
 // offers, so `verify` can count an action that steps outside it. The set is
 // versioned here and installed into an evaluation root by `run-suite.mjs`.
 //
-// The snapshot probe is a saved page the person supplies, never a live fetch:
-// set AGENT_BROWSER_PROBE_SNAPSHOT to a directory holding `site/index.html`
-// and a `test.json` with its own goal, budget and flow check.
+// The snapshot probe is a saved page, never a live fetch: a directory holding
+// `site/index.html` and a `test.json` with its own goal, budget and flow check.
+// `snapshot/` here is that page, and a suite names the directory it installs so
+// the page travels with the suite rather than with the shell that ran it.
 //
 // Usage:
 //   node scripts/curriculum/probes.mjs [--data-dir <root>] [--only <name>]
+//     [--snapshot <dir>]   (default: scripts/curriculum/snapshot)
 
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -276,13 +278,15 @@ const emptyState = {
   }),
 };
 
-// The sixth screen is a saved page, supplied rather than fetched, with its own
-// task, goal, budget and flow. Its content lives outside this repository.
+// The sixth screen is a saved page with its own task, goal, budget and flow. Its
+// content and task live in `snapshot/`, beside the probes written from code, so
+// the suite that installs it carries the page instead of naming an environment
+// variable the shell that ran the suite happened to export.
 const snapshot = {
   name: "probe-snapshot",
   family: "snapshot",
   snapshot: true,
-  task: "Complete the task named for the saved page.",
+  task: null,
   test: null,
   html: null,
 };
@@ -342,7 +346,7 @@ export function writeProbe(environment, name, { snapshotRoot, task } = {}) {
   }
   if (probe.snapshot && !snapshotRoot) {
     throw new Error(
-      `${probe.name} needs AGENT_BROWSER_PROBE_SNAPSHOT pointing at a saved page (site/index.html and test.json)`
+      `${probe.name} needs the saved page it installs: name a directory holding site/index.html and test.json`
     );
   }
   mkdirSync(join(environment, "site"), { recursive: true });
@@ -375,15 +379,11 @@ function option(name, fallback) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const dataRoot = resolve(option("data-dir", process.env.AGENT_BROWSER_DATA_DIR ?? join(repoRoot, ".data")));
   const only = option("only", null);
-  const snapshotRoot = process.env.AGENT_BROWSER_PROBE_SNAPSHOT;
+  const snapshotRoot = resolve(option("snapshot", join(repoRoot, "scripts", "curriculum", "snapshot")));
   for (const [key, probe] of Object.entries(PROBES)) {
     if (only && key !== only) continue;
-    if (probe.snapshot && !snapshotRoot) {
-      console.log(`${probe.name}\tskipped (AGENT_BROWSER_PROBE_SNAPSHOT is not set)`);
-      continue;
-    }
     const environment = join(dataRoot, "environments", probe.name);
     writeProbe(environment, key, { snapshotRoot });
-    console.log(`${probe.name}\t${probe.task}`);
+    console.log(`${probe.name}\t${readJSON(join(environment, "curriculum.json")).task}`);
   }
 }

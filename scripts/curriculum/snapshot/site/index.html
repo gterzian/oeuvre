@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Session</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 18px -apple-system, sans-serif; color: #16202c; background: #eef1f4; }
+    h1 { margin: 0; height: 128px; line-height: 128px; padding: 0 64px; font-size: 32px; }
+    main { padding: 0 64px; }
+    .tiles { display: flex; gap: 32px; }
+    .tile { width: 192px; height: 192px; padding: 16px; border: 3px solid #cbd5e1;
+            background: #fff; font-size: 22px; text-align: left; vertical-align: top; }
+    .tile.chosen { border-color: #0f766e; background: #ecfdf5; }
+    .tile small { display: block; margin-top: 8px; font-size: 16px; color: #475569; }
+    #start { display: block; width: 448px; height: 64px; margin-top: 64px; font-size: 20px;
+             border: 1px solid #0f766e; background: #0f766e; color: #fff; }
+    #result { height: 64px; line-height: 64px; margin-top: 32px; font-size: 22px; color: #0f766e; }
+  </style>
+</head>
+<body>
+  <h1>Session</h1>
+  <main>
+    <div class="tiles">
+      <button class="tile" id="duration-20" type="button">20 min<small>Quick</small></button>
+      <button class="tile" id="duration-40" type="button">40 min<small>Standard</small></button>
+      <button class="tile" id="duration-60" type="button">60 min<small>Long</small></button>
+    </div>
+    <button id="start" type="button">Start session</button>
+    <div id="result"></div>
+  </main>
+  <script src="trace.js"></script>
+  <script>
+    let minutes = null;
+    for (const duration of [20, 40, 60]) {
+      document.getElementById(`duration-${duration}`).addEventListener("click", () => {
+        minutes = duration;
+        for (const tile of document.querySelectorAll("button.tile")) {
+          tile.classList.toggle("chosen", tile.id === `duration-${duration}`);
+        }
+        document.getElementById("result").textContent = `${duration} minute session chosen.`;
+      });
+    }
+    document.getElementById("start").addEventListener("click", () => {
+      if (minutes === null) {
+        document.getElementById("result").textContent = "Choose a duration first.";
+        return;
+      }
+      document.getElementById("result").textContent = `Session started: ${minutes} minutes.`;
+      trace("session_started", { minutes });
+    });
+  </script>
+</body>
+</html>

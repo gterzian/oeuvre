@@ -58,8 +58,8 @@
       "family": "probe",
       "environment": "probe-snapshot",
       "probe": "snapshot",
-      "requiresEnv": "AGENT_BROWSER_PROBE_SNAPSHOT",
-      "task": "Complete the task named for the saved page.",
+      "snapshot": "scripts/curriculum/snapshot",
+      "task": "Start a 40 minute session.",
       "mode": "completion",
       "reviewClass": "clear"
     }

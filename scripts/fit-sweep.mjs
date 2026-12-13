@@ -109,11 +109,12 @@ writeFileSync(
     maxTrainingSteps: 600,
     modelDirectory: `${process.env.HOME}/Projects/Models/Qwen3.5-9B-4bit`,
     recentCaptures: 1,
-    // A session's generation prompt has to be a token prefix of the target's
-    // render, and only an open <think> block continues a target that carries
-    // reasoning. With it closed, every teacher-era turn and every future turn
-    // the model reasons through is refused, so the fit runs with it open.
-    thinkingEnabled: true,
+    // The render configuration is part of a frozen example's content hash, so
+    // a root has to render with the setting its dataset was frozen under. The
+    // frozen Round 0 set was extracted with thinking closed; a dataset that
+    // carries reasoning is frozen by a session that runs with the block open,
+    // and copying it here would need this value to move with it.
+    thinkingEnabled: false,
     trainingBatchSize: 1,
     trainingCritiqueOversample: oversample,
     trainingEnabled: true,

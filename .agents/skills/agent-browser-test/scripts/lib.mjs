@@ -329,10 +329,86 @@ export async function setCurrentRun(value) {
   await writeFile(currentFile, JSON.stringify(value, null, 2));
 }
 
+// The app's endpoint lives in the root it is working in, and that root moves
+// when a client asks it to. These helpers find the running app and point it at
+// the root the script wants, so a suite or a fixture needs no relaunch.
+const authFileFor = (root) => join(root, "cdp-auth.json");
+
+/// Every root under the repository's data directory, at the depth the roots
+/// actually sit: a fit root is `.data/fit-sweep/<name>`, an evaluation root is
+/// `.data/<name>`. A shallower search missed a running app in a sweep root and
+/// started a second one instead of moving the first.
+async function knownRoots(depth = 3) {
+  const roots = new Set([dataRoot]);
+  const walk = async (directory, remaining) => {
+    if (remaining < 0) return;
+    roots.add(directory);
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name.startsWith(".")) continue;
+      // environments/ and trajectories/ hold pages and runs, never a root.
+      if (entry.name === "environments" || entry.name === "trajectories") continue;
+      await walk(join(directory, entry.name), remaining - 1);
+    }
+  };
+  await walk(join(repoRoot, ".data"), depth);
+  return [...roots];
+}
+
+async function appAnswers(metadata) {
+  if (metadata?.port !== cdpPort || typeof metadata.token !== "string") return false;
+  try {
+    const response = await fetch(`http://127.0.0.1:${cdpPort}/json/version`);
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/// Returns the metadata of the app now working in this script's root, asking a
+/// running app to move there when it is working somewhere else. A root the app
+/// cannot enter — a task running, a training step in flight — is an error
+/// rather than a silent relaunch.
+async function ensureRoot() {
+  const wanted = await readJSON(cdpAuthFile);
+  if (await appAnswers(wanted)) return wanted;
+  for (const root of await knownRoots()) {
+    if (authFileFor(root) === cdpAuthFile) continue;
+    const metadata = await readJSON(authFileFor(root));
+    if (!(await appAnswers(metadata))) continue;
+    const module = await import(cdpClientPath);
+    const client = await module.connect(cdpPort);
+    try {
+      const result = await client.send("Agent.setDataDirectory", {
+        path: dataRoot,
+        authToken: metadata.token,
+      });
+      if (result?.error) throw new Error(result.error);
+    } catch (error) {
+      // A stale file from an earlier launch carries an old token and the app
+      // rejects it; that root is simply not the running one.
+      if (String(error.message).includes("authentication")) continue;
+      throw error;
+    } finally {
+      client.close();
+    }
+    const refreshed = await readJSON(cdpAuthFile);
+    if (await appAnswers(refreshed)) return refreshed;
+    throw new Error(`The app did not publish CDP metadata in ${dataRoot}.`);
+  }
+  return null;
+}
+
 export async function connectCDP() {
   const module = await import(cdpClientPath);
+  const metadata = await ensureRoot();
   const client = await module.connect(cdpPort);
-  const metadata = await readJSON(cdpAuthFile);
   if (!metadata || metadata.port !== cdpPort || typeof metadata.token !== "string"
     || metadata.fullAccess !== true
     || metadata.unfusedGDN !== true
@@ -406,7 +482,7 @@ function stopExistingApps() {
 
 export async function ensureApp() {
   if (await waitForCDP(800)) {
-    const metadata = await readJSON(cdpAuthFile);
+    const metadata = await ensureRoot();
     if (metadata?.port === cdpPort
       && typeof metadata.token === "string"
       && metadata.fullAccess === true

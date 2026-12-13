@@ -168,6 +168,16 @@ final class Trainer: @unchecked Sendable {
         return !isTraining
     }
 
+    /// Sleeps while the loop is still wanted. Cancellation ends the sleep, and
+    /// the caller must leave rather than fall through into the work that
+    /// follows: a root switch cancels the trainer so no step lands in the new
+    /// directory.
+    private func pause(_ seconds: Double) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        try? await Task.sleep(for: .seconds(seconds))
+        return !Task.isCancelled
+    }
+
     private var isTraining: Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -196,7 +206,7 @@ final class Trainer: @unchecked Sendable {
                     state: "off",
                     message: "Trainer is disabled by an immutable evaluation isolation marker."
                 )
-                try? await Task.sleep(for: .seconds(30))
+                guard await pause(30) else { return }
                 continue
             }
             if settings.trainingEnabled, settings.trainingBatchSize != 1 {
@@ -204,23 +214,23 @@ final class Trainer: @unchecked Sendable {
                     state: "off",
                     message: "Training batch size \(settings.trainingBatchSize) is unsupported; only batch size 1 is implemented."
                 )
-                try? await Task.sleep(for: .seconds(30))
+                guard await pause(30) else { return }
                 continue
             }
             collectComparisons(settings)
             if !settings.trainingEnabled {
                 set(state: "off", message: "Trainer is off in settings.")
-                try? await Task.sleep(for: .seconds(10))
+                guard await pause(10) else { return }
                 continue
             }
             if activity.isRunning {
                 set(state: "paused", message: "Paused while an agent task runs.")
-                try? await Task.sleep(for: .seconds(2))
+                guard await pause(2) else { return }
                 continue
             }
             if let reason = budgetReason(settings) {
                 set(state: "stopped", message: reason)
-                try? await Task.sleep(for: .seconds(30))
+                guard await pause(30) else { return }
                 continue
             }
             // A session that threw left its dataset unconsumed, and the same
@@ -230,7 +240,7 @@ final class Trainer: @unchecked Sendable {
                     state: "stopped",
                     message: "Training failed on the frozen examples: \(failed)"
                 )
-                try? await Task.sleep(for: .seconds(30))
+                guard await pause(30) else { return }
                 continue
             }
             // An interrupted session resumes before new examples are collected:
@@ -246,7 +256,7 @@ final class Trainer: @unchecked Sendable {
                     adapter: candidate,
                     message: "Candidate \(candidate) is awaiting isolated paired evaluation."
                 )
-                try? await Task.sleep(for: .seconds(10))
+                guard await pause(10) else { return }
                 continue
             }
             let collected: CollectedExamples
@@ -263,7 +273,7 @@ final class Trainer: @unchecked Sendable {
                         state: "stopped",
                         message: "Training failed on the frozen dataset: \(error.localizedDescription)"
                     )
-                    try? await Task.sleep(for: .seconds(30))
+                    guard await pause(30) else { return }
                     continue
                 }
             } else {
@@ -273,7 +283,7 @@ final class Trainer: @unchecked Sendable {
                 set(
                     state: "waiting",
                     message: "\(collected.examples.count)/\(settings.trainingSessionExamples) new examples.")
-                try? await Task.sleep(for: .seconds(10))
+                guard await pause(10) else { return }
                 continue
             }
             await runSession(newSession(collected, settings: settings), settings: settings)
@@ -704,7 +714,8 @@ final class Trainer: @unchecked Sendable {
     private func examples(from dataset: SessionDataset) throws -> [TrainingExample] {
         var examples: [TrainingExample] = []
         for entry in dataset.examples.sorted(by: { $0.ordinal < $1.ordinal }) {
-            examples.append(try trainingExample(from: entry))
+            guard let example = try trainingExample(from: entry) else { continue }
+            examples.append(example)
         }
         return examples
     }
@@ -716,11 +727,16 @@ final class Trainer: @unchecked Sendable {
         _ examples: [TrainingExample],
         critiqueOversample: Int
     ) -> [TrainingExample] {
-        guard critiqueOversample > 1 else { return examples }
-        return examples.flatMap { example in
-            example.turnType == "critique"
-                ? Array(repeating: example, count: critiqueOversample)
+        examples.flatMap { example -> [TrainingExample] in
+            var copies = example.turnType == "critique"
+                ? Array(repeating: example, count: max(1, critiqueOversample))
                 : [example]
+            // A premature terminate fails every probe, so the repeat cannot buy
+            // a cheap success: it only teaches that an ending exists.
+            if example.isTerminate {
+                copies.append(example)
+            }
+            return copies
         }
     }
 
@@ -730,9 +746,10 @@ final class Trainer: @unchecked Sendable {
     private func collectedFromDataset(_ dataset: SessionDataset) throws -> CollectedExamples {
         var collected = CollectedExamples()
         for entry in dataset.examples.sorted(by: { $0.ordinal < $1.ordinal }) {
+            guard let example = try trainingExample(from: entry) else { continue }
             collected.entries.append(
                 ExtractedExample(
-                    example: try trainingExample(from: entry),
+                    example: example,
                     dataset: entry
                 )
             )
@@ -1222,15 +1239,23 @@ final class Trainer: @unchecked Sendable {
                 imageHashes: content.imageHashes,
                 record: snapshot
             )
-            result.append(ExtractedExample(
-                example: try trainingExample(from: dataset),
-                dataset: dataset
-            ))
+            guard let example = try trainingExample(from: dataset) else { continue }
+            result.append(ExtractedExample(example: example, dataset: dataset))
         }
         return result
     }
 
-    private func trainingExample(from entry: DatasetExample) throws -> TrainingExample {
+    /// An `answer` turn is the agent talking, not the task closing: the prompt
+    /// asks for `terminate` to end the run, and a policy that learns to answer
+    /// instead keeps answering on a page whose task is already done. The turn
+    /// still reaches the transcript of a run; it is simply not a target.
+    private static func isTrainableTarget(_ calls: [StoredToolCall]) -> Bool {
+        calls.contains { call in
+            call.name != "mobile_use" || Self.mobileAction(call.argumentsJSON) != "answer"
+        }
+    }
+
+    private func trainingExample(from entry: DatasetExample) throws -> TrainingExample? {
         let messages = entry.record.messages
         guard let target = messages.last, target.role == "assistant",
               let calls = target.toolCalls, !calls.isEmpty
@@ -1251,6 +1276,7 @@ final class Trainer: @unchecked Sendable {
         guard content.hash == entry.contentHash else {
             throw TrainingDataError.exampleHashMismatch
         }
+        guard Self.isTrainableTarget(calls) else { return nil }
         let callText = calls.map { call in
             "<tool_call>{\"name\": \"\(call.name)\", \"arguments\": \(call.argumentsJSON)}</tool_call>"
         }.joined(separator: "\n")
@@ -1265,6 +1291,9 @@ final class Trainer: @unchecked Sendable {
         let turnType = calls.contains { call in
             call.name == "mobile_use" && Self.mobileAction(call.argumentsJSON) == "critique"
         } ? "critique" : "action"
+        let isTerminate = calls.contains { call in
+            call.name == "mobile_use" && Self.mobileAction(call.argumentsJSON) == "terminate"
+        }
         return TrainingExample(
             systemPrompt: entry.record.systemPrompt,
             messages: window,
@@ -1280,7 +1309,8 @@ final class Trainer: @unchecked Sendable {
             admissionHash: entry.admissionHash,
             cohort: entry.cohort,
             split: entry.split,
-            turnType: turnType
+            turnType: turnType,
+            isTerminate: isTerminate
         )
     }
 

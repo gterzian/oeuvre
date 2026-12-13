@@ -171,7 +171,16 @@ counts both completion and critique, plus false critiques on clear pages.
 
 The trainer freezes a session's examples before it starts. One example is one
 assistant turn; the window is prefilled as context and the loss covers only
-that turn. A session hashes its dataset, records the seed, optimizer and step
+that turn. An `answer` turn is not an example: it is the agent talking, not the
+task closing, and a policy trained on it answers instead of terminating on a
+page whose task is already done — measured on the empty-state probe. The turn
+still appears in the run's transcript, so a model that answers before it
+terminates is recorded faithfully; it just is not a target. A turn that
+terminates the task is presented twice: the corpus holds few endings, and a
+policy that rarely sees one pokes the page after the task is already done —
+measured on the empty-state probe, where the goal entry was reached and then a
+non-interactive element was pressed. A premature terminate fails every probe,
+so the repeat cannot buy a cheap success. A session hashes its dataset, records the seed, optimizer and step
 shape, and resumes from a checkpoint only when they match.
 
 A critique turn contains two kinds of token: the decision to call the action
@@ -192,10 +201,11 @@ demonstrations were not fit and the evaluation would only repeat the baseline.
 The session's generation prompt must be a token prefix of the target's render.
 With `thinkingEnabled: false` the template closes an empty `<think>` block, so
 a target that carries reasoning cannot continue it and the session is refused;
-with it on the block stays open and both shapes continue. A fit root therefore
-runs with thinking on — the frozen examples are think-free and train either
-way, while the teacher-era turns and anything the model reasons through are
-usable only there. The fit experiment sets `trainingRank`, `trainingLearningRate`,
+with it on the block stays open and both shapes continue. The flag is part of a
+frozen example's content hash, so a dataset is bound to the setting it was
+frozen under: the frozen Round 0 set is a thinking-closed set, and a dataset
+that carries reasoning has to be frozen by a session that runs with the block
+open rather than copied from another root. The fit experiment sets `trainingRank`, `trainingLearningRate`,
 `trainingPasses` and `trainingCritiqueOversample` in `settings.json`; a
 critique turn is repeated in place by the oversample and the step log carries
 `type=critique`, so its loss is read apart from the action loss it shares a
@@ -281,11 +291,12 @@ The probes are a tripwire for a known failure mode, not an estimate of "any
 UI". Their width follows the failure modes we have evidence for, and the first
 candidate set is the screens the generator cannot produce.
 
-Real pages enter through snapshots, not the network: a saved page and its assets
-live under the environment's `site/`, with the origin and the capture date in
-`curriculum.json`. A live fetch would need `AGENT_BROWSER_ALLOWED_ORIGINS`, an
-explicit approval, and would make the evaluation unreproducible as the page
-changes underneath it.
+Real pages enter through snapshots, not the network: `scripts/curriculum/snapshot/`
+holds the saved page with its own goal, budget and flow, and a suite names that
+directory, so the page is part of the suite's hash and no launch variable can
+swap it. A live fetch would need `AGENT_BROWSER_ALLOWED_ORIGINS`, an explicit
+approval, and would make the evaluation unreproducible as the page changes
+underneath it.
 
 ## Boundaries
 
@@ -296,5 +307,14 @@ changes underneath it.
   pages must match an allowed origin.
 - The CDP `Agent` domain requires a per-process token. Standard CDP is off
   unless the trusted test launcher supplies `--cdp-full-access`.
+- The data directory moves on request: `Agent.setDataDirectory` re-points the
+  settings, the adapter store, the trainer and the CDP metadata at another
+  root, refusing while a task runs or a training step is in flight. A suite,
+  a fixture or a page can therefore run against a different root without
+  relaunching the app and reloading the model. The engine's file-navigation
+  policy is built at start from `AGENT_BROWSER_DATA_DIR` and
+  `AGENT_BROWSER_ALLOWED_FILE_ROOTS`, so the test launcher allows the whole
+  repository data directory; a root the app moves to is then reachable
+  without restarting the engine.
 - The data directory is a git-ignored artifact store. The repository holds the
   code, the generated-page renderer, the skills and the design.

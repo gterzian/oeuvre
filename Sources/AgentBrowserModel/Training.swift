@@ -33,6 +33,11 @@ public struct TrainingExample: @unchecked Sendable {
     /// the action loss it sits beside.
     public var turnType: String
 
+    /// Whether the turn's call ends the task. The mixture presents these turns
+    /// twice: the corpus holds few of them, and a policy that rarely sees an
+    /// ending pokes the page after the task is already done.
+    public var isTerminate: Bool
+
     /// The same assistant turn with its tool call removed. A render of it
     /// shares the turn's prose with the full render, so the tokens the call
     /// adds are the decision the loss has to learn; the rest is prose with an
@@ -62,7 +67,8 @@ public struct TrainingExample: @unchecked Sendable {
         admissionHash: String = "",
         cohort: String = "development",
         split: String = "development",
-        turnType: String = "action"
+        turnType: String = "action",
+        isTerminate: Bool = false
     ) {
         self.systemPrompt = systemPrompt
         self.messages = messages
@@ -79,6 +85,7 @@ public struct TrainingExample: @unchecked Sendable {
         self.cohort = cohort
         self.split = split
         self.turnType = turnType
+        self.isTerminate = isTerminate
     }
 }
 

@@ -464,6 +464,7 @@ final class AgentService {
         let record = currentLoop?.conversation.current
         return [
             "status": loopState?.status.rawValue ?? "stopped",
+            "dataRoot": AppPaths.root.path,
             "finalReply": loopState?.finalReply ?? "",
             "stepCount": loopState?.stepCount ?? 0,
             "turnCount": loopState?.turnCount ?? 0,
@@ -575,6 +576,12 @@ final class AgentService {
             return "{}"
         case "Agent.getState":
             return JSON.string(state())
+        case "Agent.setDataDirectory":
+            let path = object["path"] as? String ?? ""
+            guard !path.isEmpty else {
+                return JSON.string(["error": "path is required"])
+            }
+            return JSON.string(switchDataDirectory(to: path))
         default:
             return JSON.string(["error": "unknown Agent method \(method)"])
         }
@@ -596,6 +603,72 @@ final class AgentService {
         if let output = entry.output { params["output"] = output }
         if let thinking = entry.thinking { params["thinking"] = thinking }
         engine?.emitCDPEvent(method: "Agent.stepAdded", params: params)
+    }
+
+    // MARK: - Data root
+
+    /// Points the app at another data directory. A run's evidence and an
+    /// adapter belong to the root that produced them, so the switch is refused
+    /// while a task runs and while a training step is in flight; the CDP
+    /// client asks for it instead of relaunching the app.
+    @MainActor
+    func switchDataDirectory(to path: String) -> [String: Any] {
+        let expanded = NSString(string: path).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+        guard currentLoop?.state.status != .running else {
+            return ["error": "a task is running; stop it before switching the data directory"]
+        }
+        if let running = trainer {
+            guard running.status().state != "training" else {
+                return ["error": "a training step is in flight; stop training before switching"]
+            }
+            running.stop()
+            trainer = nil
+        }
+        let previousRoot = AppPaths.root
+        AppPaths.use(url)
+        do {
+            try AppPaths.prepare()
+        } catch {
+            AppPaths.use(previousRoot)
+            AgentLog.write(
+                "data root switch failed path=\(url.path): \(error.localizedDescription)"
+            )
+            return ["error": "could not prepare \(url.path): \(error.localizedDescription)"]
+        }
+        settingsStore.reload()
+        settingsBox.settings = settingsStore.settings
+        adapterStore.reload()
+        if let loadError = settingsStore.loadError {
+            AgentLog.write(
+                "data root switched path=\(url.path) settings unreadable: \(loadError.localizedDescription)"
+            )
+        }
+        do {
+            try publishCDPMetadata()
+        } catch {
+            AgentLog.write(
+                "CDP metadata publish failed after root switch path=\(url.path): \(error.localizedDescription)"
+            )
+        }
+        // The old root's metadata would point a client at a directory the app
+        // no longer writes to.
+        let stale = previousRoot.appendingPathComponent("cdp-auth.json")
+        if stale.standardizedFileURL != AppPaths.cdpMetadataFile.standardizedFileURL {
+            try? FileManager.default.removeItem(at: stale)
+        }
+        if settings.trainingEnabled {
+            startTrainer()
+        }
+        AgentLog.write(
+            "data root switched path=\(url.path) training=\(settings.trainingEnabled) "
+                + "adapter=\(settings.adapterID ?? "base")"
+        )
+        return [
+            "dataRoot": url.path,
+            "trainingEnabled": settings.trainingEnabled,
+            "trainer": trainer?.status().state ?? "off",
+        ]
     }
 
     // MARK: - Paths
@@ -726,6 +799,14 @@ final class SettingsStore {
     var loadError: Error?
 
     init() {
+        settings = .defaults
+        reload()
+    }
+
+    /// Reads the settings of the root the app is working in. A root switch
+    /// calls this again: the configuration belongs to the directory, so two
+    /// roots can differ in training, adapter and thinking settings.
+    func reload() {
         do {
             settings = try AgentSettings.load()
             loadError = nil

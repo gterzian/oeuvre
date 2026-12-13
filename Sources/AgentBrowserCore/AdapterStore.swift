@@ -166,6 +166,20 @@ final class AdapterStore: @unchecked Sendable {
         AppPaths.adapters.appendingPathComponent("state.json")
     }
 
+    /// Re-reads the state of the root the app is working in after a root
+    /// switch: the active and candidate adapters belong to that directory.
+    func reload() {
+        lock.lock()
+        defer { lock.unlock() }
+        if let data = try? Data(contentsOf: Self.stateURL),
+           let decoded = try? JSONDecoder().decode(State.self, from: data)
+        {
+            state = decoded
+        } else {
+            state = State()
+        }
+    }
+
     var activeID: String? {
         lock.lock(); defer { lock.unlock() }
         return state.active

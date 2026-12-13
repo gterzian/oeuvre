@@ -4,7 +4,44 @@ import Foundation
 /// repository: environments, trajectories, adapters and the journal survive
 /// restarts and are never committed.
 enum AppPaths {
+    /// The root named at launch, or the one a client switched to. A class with
+    /// its own lock rather than a global, because the log writer reads the
+    /// root from its own queue.
+    private final class RootBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: URL?
+
+        var url: URL? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+            set {
+                lock.lock()
+                value = newValue
+                lock.unlock()
+            }
+        }
+    }
+
+    private static let switched = RootBox()
+
+    /// The directory the app is working in. It moves when a CDP client asks
+    /// the app to use another one, so every path below is read where it is
+    /// used rather than captured at startup.
     static var root: URL {
+        switched.url ?? launchRoot
+    }
+
+    /// Re-points the app at another data directory. The caller stops the task
+    /// and the trainer first: a run's evidence and an adapter belong to the
+    /// root that produced them.
+    static func use(_ url: URL) {
+        switched.url = url.standardizedFileURL
+    }
+
+    private static var launchRoot: URL {
         if let path = LaunchOptions.shared.dataDirectory, !path.isEmpty {
             return URL(
                 fileURLWithPath: NSString(string: path).expandingTildeInPath,

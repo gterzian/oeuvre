@@ -126,11 +126,14 @@ into the reference table. The table is versioned with the suite: a new probe
 set is `retention-2`, and the reference is re-recorded rather than edited in
 place.
 
-The saved-page probe is supplied, never fetched. Point
-`AGENT_BROWSER_PROBE_SNAPSHOT` at a directory holding `site/index.html` and a
-`test.json` with its own goal, budget and flow. Without it the run reports that
-probe skipped and retention does not hold, because the gap is part of what the
-tripwire measures.
+The saved-page probe is a page this directory ships, never a fetch: `snapshot/`
+holds its `site/index.html`, a `test.json` with a goal, a budget and a flow, and
+its `curriculum.json`. A suite names the directory it installs
+(`"snapshot": "scripts/curriculum/snapshot"`), so the page is part of the suite
+hash rather than of the shell that ran it, and a suite whose snapshot probe
+names no page fails at install instead of reporting a probe it never ran. The
+page sits outside every data root, so the trainer cannot collect it: it stays
+the one page a policy meets for the first time in the probe.
 
 ## First mixed session
 
@@ -171,6 +174,15 @@ work that follows:
   whole: the split is skipped rather than guessed. A target with no prose logs
   `decision=` alone, without `prose=`: 25 of the frozen set's 47 examples are
   that shape, and all 9 critique examples are among the 22 that split both ways.
+- **Terminate is scarce, so it repeats.** Every turn that ends a task is
+  presented twice in the mixture. The empty-state probe reached its goal and
+  then pressed an inert element instead of stopping; a premature terminate
+  fails the probe, so repeating the ending cannot buy an unearned success.
+- **Terminate closes a task, answer does not.** The mixture carries no
+  `answer` target: a policy trained on answer turns answers instead of
+  terminating once the task is done, which is what the empty-state probe
+  measured. The run may still answer on the way; it does not learn it as the
+  last move.
 - **Two-sided supervision.** A review-mode run that *completes* a clear page is
   the negative half of the critique decision. `review.mjs` writes it
   `trainingAllowed: false` as test evidence today, so the mixture contains only

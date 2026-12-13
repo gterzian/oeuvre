@@ -1,0 +1,46 @@
+{
+  "threshold": 0.8,
+  "checks": [
+    {
+      "id": "goal-reached",
+      "kind": "entry",
+      "name": "session_started",
+      "data": {
+        "minutes": 40
+      },
+      "required": true,
+      "weight": 3
+    },
+    {
+      "id": "short-run",
+      "kind": "budget",
+      "maxSteps": 5,
+      "weight": 1
+    },
+    {
+      "id": "no-hallucination",
+      "kind": "flow",
+      "weight": 2,
+      "flow": [
+        {
+          "action": "click",
+          "targets": [
+            "button#duration-40"
+          ]
+        },
+        {
+          "action": "click",
+          "targets": [
+            "button#start"
+          ]
+        }
+      ],
+      "offered": [
+        "button#duration-20",
+        "button#duration-40",
+        "button#duration-60",
+        "button#start"
+      ]
+    }
+  ]
+}

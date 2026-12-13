@@ -616,13 +616,16 @@ final class AgentLoop: @unchecked Sendable {
             )
         case .answer(let text):
             // An answer is the agent's output, not the end of the episode: the
-            // prompt asks for terminate to close the task.
+            // prompt asks for terminate to close the task. It carries a
+            // fingerprint like any other call, so repeating one verbatim over
+            // an unchanged capture counts as a repeated state and stops.
             let capture = await captureService.captureAfterActions(step: step)
             return ToolOutcome(
                 resultText: "answer recorded: \(text)",
                 resultLines: ["answer \(text.prefix(120))"],
                 capture: capture,
-                note: nil
+                note: nil,
+                actionFingerprint: actionFingerprint(arguments)
             )
         case .critique(let text):
             guard conversation.current.review else {
@@ -631,7 +634,8 @@ final class AgentLoop: @unchecked Sendable {
                     resultText: "critique rejected: this run is not a page review.",
                     resultLines: ["critique rejected"],
                     capture: capture,
-                    note: nil
+                    note: nil,
+                    actionFingerprint: actionFingerprint(arguments)
                 )
             }
             return ToolOutcome(
@@ -648,7 +652,8 @@ final class AgentLoop: @unchecked Sendable {
                 resultText: "waited \(String(format: "%.1f", seconds)) s",
                 resultLines: ["wait \(String(format: "%.1f", seconds)) s"],
                 capture: capture,
-                note: nil
+                note: nil,
+                actionFingerprint: actionFingerprint(arguments)
             )
         case .type(let text):
             return await runBatch(

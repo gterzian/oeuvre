@@ -66,6 +66,9 @@ copies `trace.js` next to the page, and `prompt` reads
 
 ## Run and rate
 7. `scripts/launch <name>`
+   Every command here asks a running app to work in `AGENT_BROWSER_DATA_DIR`
+   over `Agent.setDataDirectory`, so a test root needs no relaunch. The app
+   refuses while a task runs or a training step is in flight.
 8. `scripts/prompt "<task>" --timeout <seconds>`. Phrase the task as a person
    would; vary the wording across runs of the same page, so the policy maps
    language to the controls instead of memorising one sentence. Size the
