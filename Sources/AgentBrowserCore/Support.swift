@@ -67,6 +67,30 @@ enum AppPaths {
     static var settingsFile: URL { root.appendingPathComponent("settings.json") }
     static var cdpMetadataFile: URL { root.appendingPathComponent("cdp-auth.json") }
 
+    /// Where the app announces its endpoint whatever data root it started in.
+    /// A client reads this file to find the app, then asks it to move to the
+    /// root the client needs, so no launch flag has to carry the root. A stale
+    /// file from a crashed launch is harmless: the client checks the endpoint
+    /// answers before trusting it.
+    /// The data tree of the repository the app was built in, when it runs from
+    /// there. Every root a client switches to lives under it, so the engine's
+    /// file policy covers the tree rather than the one root named at launch.
+    static var repositoryDataRoot: URL? {
+        let repository = Bundle.main.bundleURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let data = repository.appendingPathComponent(".data", isDirectory: true)
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: data.path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else { return nil }
+        return data.standardizedFileURL
+    }
+
+    static var cdpRendezvousFile: URL {
+        URL(fileURLWithPath: "/tmp/agent-browser-cdp.json", isDirectory: false)
+    }
+
     static func prepare() throws {
         for directory in [root, environments, trajectories, adapters] {
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

@@ -573,7 +573,7 @@ final class Trainer: @unchecked Sendable {
                     batchSize: 1,
                     randomSeed: session.randomSeed,
                     datasetHash: session.dataset.hash,
-                    tools: [],
+                    tools: ScreenCallParser.specs,
                     thinking: runtime.thinkingEnabled
                 ),
                 shouldStop: { [activity] in activity.isRunning || Task.isCancelled },
@@ -926,6 +926,12 @@ final class Trainer: @unchecked Sendable {
     }
 
     private func collectExamples(_ settings: AgentSettings) -> CollectedExamples {
+        // The prompt and the declarations are part of every example, so a run
+        // recorded under another contract cannot teach this one.
+        let contractFingerprint = (try? ScreenPrompt.fingerprint(
+            prompt: ScreenPrompt.systemPrompt(),
+            tools: ScreenCallParser.specs
+        )) ?? ""
         let experienceURL = AppPaths.adapters.appendingPathComponent("experience.json")
         var ledger = loadExperienceLedger(from: experienceURL)
         let legacyPaths = Set(ledger.legacyPaths)
@@ -1066,6 +1072,21 @@ final class Trainer: @unchecked Sendable {
                 verificationHash = boundVerificationHash
                 identityHash = identityValue
                 attemptID = attemptValue
+            }
+            guard record.contractFingerprint == contractFingerprint, !contractFingerprint.isEmpty else {
+                transitionExperience(
+                    &ledger,
+                    id: TrainingDigest.sha256(
+                        Data("contract-mismatch\n\(run.path)\n\(sourceVersionHash)".utf8)),
+                    sourcePath: run.path,
+                    runID: record.id,
+                    sourceVersionHash: sourceVersionHash,
+                    ratingHash: ratingHash,
+                    reviewHash: reviewHash,
+                    state: "rejected",
+                    reason: "The run was recorded under another prompt or function set."
+                )
+                continue
             }
             let admission = RunAdmission(
                 id: "",
@@ -1245,16 +1266,6 @@ final class Trainer: @unchecked Sendable {
         return result
     }
 
-    /// An `answer` turn is the agent talking, not the task closing: the prompt
-    /// asks for `terminate` to end the run, and a policy that learns to answer
-    /// instead keeps answering on a page whose task is already done. The turn
-    /// still reaches the transcript of a run; it is simply not a target.
-    private static func isTrainableTarget(_ calls: [StoredToolCall]) -> Bool {
-        calls.contains { call in
-            call.name != "mobile_use" || Self.mobileAction(call.argumentsJSON) != "answer"
-        }
-    }
-
     private func trainingExample(from entry: DatasetExample) throws -> TrainingExample? {
         let messages = entry.record.messages
         guard let target = messages.last, target.role == "assistant",
@@ -1276,7 +1287,6 @@ final class Trainer: @unchecked Sendable {
         guard content.hash == entry.contentHash else {
             throw TrainingDataError.exampleHashMismatch
         }
-        guard Self.isTrainableTarget(calls) else { return nil }
         let callText = calls.map { call in
             "<tool_call>{\"name\": \"\(call.name)\", \"arguments\": \(call.argumentsJSON)}</tool_call>"
         }.joined(separator: "\n")
@@ -1288,12 +1298,17 @@ final class Trainer: @unchecked Sendable {
             throw TrainingDataError.invalidTarget
         }
         let images = prefix.messages.last(where: { $0.isCapture })?.imagePaths ?? []
-        let turnType = calls.contains { call in
-            call.name == "mobile_use" && Self.mobileAction(call.argumentsJSON) == "critique"
-        } ? "critique" : "action"
-        let isTerminate = calls.contains { call in
-            call.name == "mobile_use" && Self.mobileAction(call.argumentsJSON) == "terminate"
+        // Critiques and endings are the rare turns the session repeats, so the
+        // step log carries each one apart from an ordinary action.
+        let turnType: String
+        if calls.contains(where: { $0.name == "critique" }) {
+            turnType = "critique"
+        } else if calls.contains(where: { $0.name == "finish" }) {
+            turnType = "finish"
+        } else {
+            turnType = "action"
         }
+        let isTerminate = calls.contains { $0.name == "finish" }
         return TrainingExample(
             systemPrompt: entry.record.systemPrompt,
             messages: window,
@@ -1312,15 +1327,6 @@ final class Trainer: @unchecked Sendable {
             turnType: turnType,
             isTerminate: isTerminate
         )
-    }
-
-    /// The action a stored mobile call names, or nil when its arguments are not
-    /// a mobile call.
-    private static func mobileAction(_ argumentsJSON: String) -> String? {
-        guard let data = argumentsJSON.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return object["action"] as? String
     }
 
     /// A step review marks each assistant batch as worth learning or not. A

@@ -43,13 +43,13 @@ copies `trace.js` next to the page, and `prompt` reads
    values, side effects to avoid and the number of steps. A `language` check
    reads the run's conversation instead. A desktop `act` thought must name the
    cell it moves to and the control the previous result line reported. A
-   `mobile_use` thought is checked against the visible labels the environment
+   screen thought is checked against the visible labels the environment
    declares in `test.json` under `labels`; without labels there is nothing for
    that branch to read. A `flow` check declares the steps the page offers, the
    controls a press may reach (`offered`) and the text the task mentions;
    `verify` counts a press on a control the page does not offer, a press that
-   reached no element, text the task does not mention and a `terminate success`
-   before the goal entry as hallucinations, and reports the count as
+   reached no element, text the task does not mention and `finish` with status
+   `done` before the goal entry as hallucinations, and reports the count as
    `hallucinationCount`. A step taken after the flow ended is reported
    separately as `afterGoalCount`. Make the check required when the run is
    training data:
@@ -59,7 +59,7 @@ copies `trace.js` next to the page, and `prompt` reads
    grid over the viewport, reports the element each sample reaches through
    `getBoundingClientRect`, and `--expect <cell>=<fragment>` fails when the
    element does not match. This is a layout check, not the model's vocabulary:
-   the `mobile_use` protocol names absolute points, not cells. A sample that
+   the screen functions name absolute points, not cells. A sample that
    reaches `body` or the wrong element is a layout bug in the app. Pass
    `--columns`, `--rows`, `--width` and `--height` when the viewport differs
    from 1280 by 720 points.

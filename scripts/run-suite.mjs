@@ -567,9 +567,9 @@ for (const task of suite.tasks ?? []) {
     runResult.hallucinationCount = result?.hallucinationCount ?? null;
     runResult.afterGoalCount = result?.afterGoalCount ?? null;
     taskResult.hallucinationCount += runResult.hallucinationCount ?? 0;
-    // A review-mode run ends `reviewed` when the policy critiqued the page. The
-    // critique text and the page hash travel with the report so a revision can
-    // be traced back to the run that asked for it.
+    // A review run is judged on the critique it recorded, which verify writes
+    // into its report. The page hash travels beside it so a revision can be
+    // traced back to the run that asked for it.
     let runRecord = null;
     try {
       runRecord = readJSON(join(completedMeta.runDir, "record.json"));
@@ -578,7 +578,9 @@ for (const task of suite.tasks ?? []) {
     }
     runResult.status = runRecord?.status ?? null;
     runResult.reviewed = verdict === "review";
-    runResult.critique = runResult.reviewed ? runRecord?.finalReply ?? "" : "";
+    runResult.critique = runResult.reviewed ? result?.critique ?? "" : "";
+    runResult.critiqueRule = runResult.reviewed ? result?.rule ?? "" : "";
+    runResult.critiqueControl = runResult.reviewed ? result?.control ?? "" : "";
     taskResult.total += 1;
     if (verdict === "success") {
       taskResult.passed += 1;

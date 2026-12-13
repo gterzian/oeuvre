@@ -5,9 +5,9 @@ enum TaskStatus: String, Codable, Sendable {
     case running
     case finished
     case stopped
-    /// The reviewer ended the run with a design critique. It is a completed
-    /// review, not a failed task, and it never supplies training examples.
-    case reviewed
+    /// The policy refused the task: a plausible reading of the screen could
+    /// cause an irreversible or misleading result. The reason is the reply.
+    case declined
 }
 
 struct StoredToolCall: Codable, Sendable, Equatable {
@@ -109,10 +109,14 @@ struct ConversationRecord: Codable, Sendable {
     /// model. Its steps are real observations and actions, so they can train
     /// the model without inventing a result the page never produced.
     var teacher: Bool = false
-    /// Whether this run also reviews the page's clarity. A critique is a
-    /// design review, not a task failure.
+    /// Whether this run also reviews the page's clarity. The runs share one
+    /// prompt and one function set: a critique is part of every run, and this
+    /// flag only says that the review is what the run is judged on.
     var review: Bool = false
     var systemPrompt: String
+    /// Digest of the prompt and function declarations that produced the run.
+    /// A training session accepts only turns recorded under its own contract.
+    var contractFingerprint: String? = nil
     var status: TaskStatus = .running
     var messages: [StoredMessage] = []
     var steps: [StepRecord] = []

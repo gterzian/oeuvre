@@ -222,7 +222,7 @@ final class AgentLoop: @unchecked Sendable {
                     try await runtime.promptTokenCount(
                         systemPrompt: record.systemPrompt,
                         history: ModelRuntime.PromptHistory(messages),
-                        tools: []
+                        tools: ScreenCallParser.specs
                     )
                 }
             } catch {
@@ -245,7 +245,7 @@ final class AgentLoop: @unchecked Sendable {
                 reply = try await runtime.generate(
                     systemPrompt: record.systemPrompt,
                     history: window.messages,
-                    tools: [],
+                    tools: ScreenCallParser.specs,
                     thinking: retriedWithoutThinking ? false : nil
                 )
                 // Decode rate is what the snapshot's weights cost per token; the
@@ -563,39 +563,35 @@ final class AgentLoop: @unchecked Sendable {
 
     private func apply(call: ToolCall, step: Int) async -> ToolOutcome {
         let arguments = call.function.arguments.mapValues { $0.anyValue }
-        switch call.function.name {
-        case "mobile_use":
-            return await applyMobile(arguments: arguments, call: call, step: step)
-
-        default:
-            return ToolOutcome(
-                resultText: "Unknown tool \(call.function.name).",
-                resultLines: ["unknown tool \(call.function.name)"],
-                capture: nil,
-                note: nil
-            )
-        }
+        return await applyScreen(
+            name: call.function.name,
+            arguments: arguments,
+            call: call,
+            step: step
+        )
     }
 
-    /// Translates one `mobile_use` call into the UI events the engine delivers.
+    /// Translates one screen call into the UI events the engine delivers.
     /// Coordinates are mapped from the model's 999 by 999 screen onto the
     /// viewport; the screenshot is resized to a square before it reaches the
-    /// model, so the map is proportional on both axes.
-    private func applyMobile(
+    /// model, so the map is proportional on both axes. A critique is recorded
+    /// and the run continues; only finish ends it.
+    private func applyScreen(
+        name: String,
         arguments: [String: Any],
         call: ToolCall,
         step: Int
     ) async -> ToolOutcome {
         observe()
-        let parsed = MobileActionParser.parse(arguments: arguments)
+        let parsed = ScreenCallParser.parse(name: name, arguments: arguments)
         let batchID =
             "\(conversation.current.id)-step-\(step)-\(call.id ?? UUID().uuidString)"
-        guard let action = parsed.action else {
+        guard let action = parsed.call else {
             let capture = await captureService.captureAfterActions(step: step)
             let diagnosis = parsed.rejection ?? "the call held no action this reader accepts"
             return ToolOutcome(
-                resultText: "mobile_use: rejected, \(diagnosis)\nA screenshot follows.",
-                resultLines: ["mobile_use rejected: \(diagnosis)"],
+                resultText: "\(name): rejected, \(diagnosis)\nA screenshot follows.",
+                resultLines: ["\(name) rejected: \(diagnosis)"],
                 capture: capture,
                 note: nil,
                 batchID: batchID,
@@ -603,47 +599,20 @@ final class AgentLoop: @unchecked Sendable {
             )
         }
         switch action {
-        case .terminate(let success):
-            return ToolOutcome(
-                resultText: "terminate \(success ? "success" : "failure")",
-                resultLines: ["terminate \(success ? "success" : "failure")"],
-                capture: nil,
-                note: nil,
-                terminal: TaskTerminal(
-                    status: success ? .finished : .stopped,
-                    reply: success ? "Task completed." : "Task reported failure."
-                )
-            )
-        case .answer(let text):
-            // An answer is the agent's output, not the end of the episode: the
-            // prompt asks for terminate to close the task. It carries a
-            // fingerprint like any other call, so repeating one verbatim over
-            // an unchanged capture counts as a repeated state and stops.
+        case .finish(let status, let message):
+            return finishOutcome(status: status, message: message, arguments: arguments)
+        case .critique(let rule, let control, let problem):
+            // A critique is part of the run, not the end of it: the page keeps
+            // its task and the policy carries on after saying what cost it
+            // thought. The capture keeps a screenshot in the next turn.
             let capture = await captureService.captureAfterActions(step: step)
+            let detail = "rule=\(rule.rawValue) control=\(control) problem=\(problem)"
             return ToolOutcome(
-                resultText: "answer recorded: \(text)",
-                resultLines: ["answer \(text.prefix(120))"],
+                resultText: "critique recorded: \(detail)\nA screenshot follows. Continue the task.",
+                resultLines: ["critique \(rule.rawValue) on \(control)"],
                 capture: capture,
                 note: nil,
                 actionFingerprint: actionFingerprint(arguments)
-            )
-        case .critique(let text):
-            guard conversation.current.review else {
-                let capture = await captureService.captureAfterActions(step: step)
-                return ToolOutcome(
-                    resultText: "critique rejected: this run is not a page review.",
-                    resultLines: ["critique rejected"],
-                    capture: capture,
-                    note: nil,
-                    actionFingerprint: actionFingerprint(arguments)
-                )
-            }
-            return ToolOutcome(
-                resultText: "critique recorded: \(text)",
-                resultLines: ["critique \(text.prefix(120))"],
-                capture: nil,
-                note: nil,
-                terminal: TaskTerminal(status: .reviewed, reply: text)
             )
         case .wait(let seconds):
             let milliseconds = Int((seconds * 1000).rounded())
@@ -673,7 +642,7 @@ final class AgentLoop: @unchecked Sendable {
                 toolCallID: call.id,
                 fingerprint: actionFingerprint(arguments)
             )
-        case .longPress(let point, let seconds):
+        case .hold(let point, let seconds):
             return await runBatch(
                 actions: [.longPress(viewportTarget(point), seconds: seconds)],
                 note: "",
@@ -682,32 +651,36 @@ final class AgentLoop: @unchecked Sendable {
                 toolCallID: call.id,
                 fingerprint: actionFingerprint(arguments)
             )
-        case .swipe(let start, let end):
+        case .drag(let from, let to):
             return await runBatch(
-                actions: [.swipe(from: viewportTarget(start), to: viewportTarget(end))],
+                actions: [.drag(from: viewportTarget(from), to: viewportTarget(to))],
                 note: "",
                 batchID: batchID,
                 step: step,
                 toolCallID: call.id,
                 fingerprint: actionFingerprint(arguments)
             )
-        case .systemButton(let button):
-            let mapped: AgentAction
-            switch button {
-            case "Back":
-                mapped = .browserBack
-            case "Home":
-                // No home screen exists in a web page; Home scrolls the document
-                // to its top, the nearest supported control.
-                mapped = .key("Home", modifiers: [])
-            case "Menu":
-                // Escape dismisses an open menu or dialog.
-                mapped = .key("Escape", modifiers: [])
-            default:
-                mapped = .key("Enter", modifiers: [])
-            }
+        case .scroll(let point, let dx, let dy):
             return await runBatch(
-                actions: [mapped],
+                actions: [.scroll(viewportTarget(point), dx: dx, dy: dy)],
+                note: "",
+                batchID: batchID,
+                step: step,
+                toolCallID: call.id,
+                fingerprint: actionFingerprint(arguments)
+            )
+        case .press(let key):
+            return await runBatch(
+                actions: [.key(key, modifiers: [])],
+                note: "",
+                batchID: batchID,
+                step: step,
+                toolCallID: call.id,
+                fingerprint: actionFingerprint(arguments)
+            )
+        case .back:
+            return await runBatch(
+                actions: [.browserBack],
                 note: "",
                 batchID: batchID,
                 step: step,
@@ -717,9 +690,36 @@ final class AgentLoop: @unchecked Sendable {
         }
     }
 
+    private func finishOutcome(
+        status: ScreenFinishStatus,
+        message: String,
+        arguments: [String: Any]
+    ) -> ToolOutcome {
+        let reply = message.isEmpty
+            ? (status == .done ? "Task completed." : "The run ended without a message.")
+            : message
+        let taskStatus: TaskStatus
+        switch status {
+        case .done:
+            taskStatus = .finished
+        case .declined:
+            taskStatus = .declined
+        case .stuck:
+            taskStatus = .stopped
+        }
+        return ToolOutcome(
+            resultText: "finish \(status.rawValue): \(reply)",
+            resultLines: ["finish \(status.rawValue) \(reply.prefix(120))"],
+            capture: nil,
+            note: nil,
+            actionFingerprint: actionFingerprint(arguments),
+            terminal: TaskTerminal(status: taskStatus, reply: reply)
+        )
+    }
+
     private func viewportTarget(_ point: CGPoint) -> PointerTarget {
         .point(
-            MobileActionParser.viewportPoint(
+            ScreenCallParser.viewportPoint(
                 point,
                 in: captureService.grid.origin.size
             )
@@ -1265,7 +1265,7 @@ final class AgentLoop: @unchecked Sendable {
     private func finish(status: TaskStatus, reply: String, notify: Bool = true) {
         lock.lock()
         guard self.status != .finished && self.status != .stopped
-            && self.status != .reviewed
+            && self.status != .declined
         else {
             lock.unlock()
             return

@@ -11,7 +11,7 @@ import {
   validateRunIdentity,
   writeJSON,
 } from "./lib.mjs";
-import { evaluateFlow, mobileActions } from "./flow.mjs";
+import { evaluateFlow, screenActions, SCREEN_FUNCTIONS } from "./flow.mjs";
 
 const parsed = parseArgs(process.argv.slice(2));
 const name = parsed.positional[0];
@@ -140,7 +140,7 @@ function evaluate(check) {
         offered: check.offered ?? null,
         mentions: check.mentions ?? [],
         goalReached,
-        actions: mobileActions(conversation),
+        actions: screenActions(conversation),
       });
       return {
         pass: outcome.count === 0,
@@ -165,7 +165,7 @@ function evaluate(check) {
         }
         if (message.role !== "assistant") continue;
         const act = (message.toolCalls ?? []).find(
-          (call) => call.name === "act" || call.name === "mobile_use"
+          (call) => call.name === "act" || SCREEN_FUNCTIONS.has(call.name)
         );
         if (!act) continue;
         acts += 1;
@@ -175,10 +175,10 @@ function evaluate(check) {
         } catch {
           argumentsJSON = {};
         }
-        if (act.name === "mobile_use") {
-          // A mobile run has no cell names and closes with terminate, so the
-          // page's own labels are the only language a thought can be checked
-          // against; the environment's test.json may carry them.
+        if (act.name !== "act") {
+          // A screen run has no cell names, so the page's own labels are the
+          // only language a thought can be checked against; the environment's
+          // test.json may carry them.
           const language = `${message.content ?? ""} ${message.thinking ?? ""}`.toLowerCase();
           const labels = test.labels ?? [];
           if (labels.length > 0 && !labels.some((label) => language.includes(String(label).toLowerCase()))) {
@@ -231,7 +231,7 @@ function reviewSteps(record, conversation) {
   for (const message of messages) {
     if (message.role !== "assistant") continue;
     const act = (message.toolCalls ?? []).find(
-      (call) => call.name === "act" || call.name === "mobile_use"
+      (call) => call.name === "act" || SCREEN_FUNCTIONS.has(call.name)
     );
     if (!act) continue;
     let argumentsJSON = {};
@@ -240,14 +240,14 @@ function reviewSteps(record, conversation) {
     } catch {
       argumentsJSON = {};
     }
-    const mobile = act.name === "mobile_use";
+    const screen = act.name !== "act";
     const result = resultsByStep.get(message.step) ?? "";
-    const actions = mobile
-      ? [{ type: argumentsJSON.action, ...argumentsJSON }]
+    const actions = screen
+      ? [{ type: act.name, ...argumentsJSON }]
       : argumentsJSON.actions ?? [];
     const judged = [];
     for (const action of actions) {
-      if (mobile && action.type === "click") {
+      if (screen && (action.type === "click" || action.type === "hold" || action.type === "drag")) {
         const press = result.match(/press ([^\n,]+)/i)?.[1]?.trim() ?? "";
         const failed =
           /press none/i.test(result) || press === "" || /^(body|html|section)$/i.test(press);
@@ -257,10 +257,10 @@ function reviewSteps(record, conversation) {
             ? `press ${press || "none"} did not reach a control`
             : `press ${press}`,
         });
-      } else if (mobile) {
-        // A swipe is a scroll gesture, a wait has no target, and answer,
-        // terminate and system_button end or answer the task; none of them
-        // presses a control, so none of them can have missed one.
+      } else if (screen) {
+        // A scroll moves the view, a wait has no target, and type, press,
+        // back, critique and finish do not press a control, so none of them
+        // can have missed one.
         judged.push({ landed: true, reason: `${action.type} has no press to judge` });
       } else if (action.type === "type" || action.type === "key") {
         // The observation line reads `press <target>, focus <state> <name>
@@ -294,10 +294,10 @@ function reviewSteps(record, conversation) {
     steps.push({
       step: message.step,
       actions: actions.map((action) => {
-        if (mobile) {
-          const coordinate = Array.isArray(action.coordinate)
-            ? ` ${action.coordinate.join(",")}`
-            : "";
+        if (screen) {
+          const coordinate = Array.isArray(action.point)
+            ? ` ${action.point.join(",")}`
+            : (Array.isArray(action.from) ? ` ${action.from.join(",")}` : "");
           return `${action.type}${coordinate}`;
         }
         return action.type + (action.cell ? ` ${action.cell}` : "");
@@ -324,10 +324,13 @@ function reviewSteps(record, conversation) {
   };
 }
 
-// A review run ends with a design critique, not a task result. It is a
-// completed review and never a training success; the pipeline records the
-// critique separately and revises the page before the task is run again.
-if (record.status === "reviewed") {
+// A review run is judged on the critique it recorded, not on the task result.
+// The critique is a call inside the run, and the run continues afterwards, so
+// the report carries the last critique it made.
+const critique = screenActions(conversation)
+  .filter((action) => action.action === "critique")
+  .pop();
+if (record.review === true && critique) {
   const report = {
     schemaVersion: 1,
     verifierVersion: 1,
@@ -338,6 +341,9 @@ if (record.status === "reviewed") {
     cohortID: identity?.cohortID ?? null,
     verdict: "review",
     reviewed: true,
+    critique: critique.problem,
+    rule: critique.rule,
+    control: critique.control,
     score: 1,
     threshold: test.threshold ?? 0.8,
     requiredFailed: false,
@@ -359,7 +365,9 @@ if (record.status === "reviewed") {
     join(runMeta.runDir, "step-reviews.json"),
     reviewSteps(record, conversation)
   );
-  process.stdout.write(`verify ${name}: REVIEW\n${record.finalReply ?? ""}\nrun: ${runMeta.runDir}\n`);
+  process.stdout.write(
+    `verify ${name}: REVIEW ${critique.rule} on ${critique.control}\n${critique.problem}\nrun: ${runMeta.runDir}\n`
+  );
   await setCurrentRun({ ...runMeta, verifiedAt: new Date().toISOString(), verdict: "review" });
   process.exit(0);
 }

@@ -371,16 +371,35 @@ async function appAnswers(metadata) {
   }
 }
 
+/// The file the app announces its endpoint in whatever data root it started
+/// in. A client reads it to find the app and then asks the app to move, so the
+/// root never has to be named on the app's launch line.
+const rendezvousFile = "/tmp/agent-browser-cdp.json";
+
+async function readMetadata(path) {
+  try {
+    return await readJSON(path);
+  } catch {
+    return null;
+  }
+}
+
 /// Returns the metadata of the app now working in this script's root, asking a
 /// running app to move there when it is working somewhere else. A root the app
 /// cannot enter — a task running, a training step in flight — is an error
 /// rather than a silent relaunch.
 async function ensureRoot() {
-  const wanted = await readJSON(cdpAuthFile);
+  const wanted = await readMetadata(cdpAuthFile);
   if (await appAnswers(wanted)) return wanted;
+  const announced = await readMetadata(rendezvousFile);
+  const candidates = [];
+  if (announced) candidates.push(announced);
   for (const root of await knownRoots()) {
     if (authFileFor(root) === cdpAuthFile) continue;
-    const metadata = await readJSON(authFileFor(root));
+    const metadata = await readMetadata(authFileFor(root));
+    if (metadata) candidates.push(metadata);
+  }
+  for (const metadata of candidates) {
     if (!(await appAnswers(metadata))) continue;
     const module = await import(cdpClientPath);
     const client = await module.connect(cdpPort);
@@ -392,13 +411,13 @@ async function ensureRoot() {
       if (result?.error) throw new Error(result.error);
     } catch (error) {
       // A stale file from an earlier launch carries an old token and the app
-      // rejects it; that root is simply not the running one.
+      // rejects it; that route to the app is simply not the running one.
       if (String(error.message).includes("authentication")) continue;
       throw error;
     } finally {
       client.close();
     }
-    const refreshed = await readJSON(cdpAuthFile);
+    const refreshed = await readMetadata(cdpAuthFile);
     if (await appAnswers(refreshed)) return refreshed;
     throw new Error(`The app did not publish CDP metadata in ${dataRoot}.`);
   }

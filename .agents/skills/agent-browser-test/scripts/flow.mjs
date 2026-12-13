@@ -20,10 +20,17 @@ export function parsePressTarget(result) {
   return target;
 }
 
-// One entry per `mobile_use` call, in turn order, with the element its press
+// The functions a screen offers. A call named anything else is not a step
+// through the page.
+export const SCREEN_FUNCTIONS = new Set([
+  "click", "hold", "drag", "scroll", "type",
+  "press", "back", "wait", "critique", "finish",
+]);
+
+// One entry per screen call, in turn order, with the element its press
 // reached. The tool result is joined by step because a batch's result is the
 // page's own account of what the call did.
-export function mobileActions(conversation) {
+export function screenActions(conversation) {
   const results = new Map();
   for (const message of conversation?.messages ?? []) {
     if (message.role === "tool" && message.step !== undefined) {
@@ -33,7 +40,7 @@ export function mobileActions(conversation) {
   const actions = [];
   for (const message of conversation?.messages ?? []) {
     if (message.role !== "assistant") continue;
-    const call = (message.toolCalls ?? []).find((candidate) => candidate.name === "mobile_use");
+    const call = (message.toolCalls ?? []).find((candidate) => SCREEN_FUNCTIONS.has(candidate.name));
     if (!call) continue;
     let argumentsJSON = {};
     try {
@@ -42,13 +49,24 @@ export function mobileActions(conversation) {
       argumentsJSON = {};
     }
     const result = results.get(message.step) ?? "";
+    const point = (value) => {
+      if (Array.isArray(value)) return { x: Number(value[0]), y: Number(value[1]) };
+      return null;
+    };
     actions.push({
       step: message.step,
-      action: argumentsJSON.action,
+      action: call.name,
       target: parsePressTarget(result),
+      from: point(argumentsJSON.from),
+      to: point(argumentsJSON.to),
       text: typeof argumentsJSON.text === "string" ? argumentsJSON.text : "",
-      button: argumentsJSON.button,
+      key: typeof argumentsJSON.key === "string" ? argumentsJSON.key : "",
+      direction: argumentsJSON.direction,
       status: argumentsJSON.status,
+      message: typeof argumentsJSON.message === "string" ? argumentsJSON.message : "",
+      rule: typeof argumentsJSON.rule === "string" ? argumentsJSON.rule : "",
+      control: typeof argumentsJSON.control === "string" ? argumentsJSON.control : "",
+      problem: typeof argumentsJSON.problem === "string" ? argumentsJSON.problem : "",
     });
   }
   return actions;
@@ -59,14 +77,14 @@ function targetsOf(step) {
 }
 
 function describe(step) {
-  if (step.action === "click" || step.action === "long_press") {
+  if (step.action === "click" || step.action === "long_press" || step.action === "drag") {
     return `a press on ${targetsOf(step).join(" or ")}`;
   }
   if (step.action === "type") {
     return `typing ${(step.text ?? []).join(" or ") || "the task's own text"}`;
   }
   if (step.action === "system_button") {
-    return `the ${step.button ?? "Enter"} system button`;
+    return `the ${step.button ?? "Enter"} key`;
   }
   return step.action;
 }
@@ -89,22 +107,22 @@ export function evaluateFlow({
   let cursor = 0;
   for (const action of actions) {
     const expected = flow[cursor] ?? null;
-    if (action.action === "terminate") {
-      if (action.status === "success" && !goalReached) {
+    if (action.action === "finish") {
+      if (action.status === "done" && !goalReached) {
         violations.push(
           `step ${action.step}: reported success before the page reached its goal`
         );
       }
       continue;
     }
-    if (action.action === "answer" || action.action === "wait"
-      || action.action === "swipe" || action.action === "critique") {
-      // None of these takes a step through the page's flow: an answer and a
-      // critique are text, a wait has no target, and a swipe moves the
-      // document rather than pressing a control.
+    if (action.action === "wait" || action.action === "critique"
+      || action.action === "scroll" || action.action === "back") {
+      // None of these takes a step through the page's flow: a wait has no
+      // target, a critique records a problem and continues, a scroll moves the
+      // view, and back leaves the page.
       continue;
     }
-    if (action.action === "click" || action.action === "long_press") {
+    if (action.action === "click" || action.action === "hold" || action.action === "drag") {
       const target = action.target;
       if (!target) {
         violations.push(
@@ -122,7 +140,8 @@ export function evaluateFlow({
         afterGoal += 1;
         continue;
       }
-      if ((expected.action === "click" || expected.action === "long_press")
+      if ((expected.action === "click" || expected.action === "long_press"
+        || expected.action === "drag")
         && targetsOf(expected).includes(target)) {
         cursor += 1;
       }
@@ -150,20 +169,20 @@ export function evaluateFlow({
       cursor += 1;
       continue;
     }
-    if (action.action === "system_button") {
+    if (action.action === "press") {
       if (!expected) {
         afterGoal += 1;
         continue;
       }
       if (expected.action !== "system_button") {
         violations.push(
-          `step ${action.step}: used system_button ${action.button ?? "none"} while the page offers ${describe(expected)}`
+          `step ${action.step}: pressed ${action.key || "a key"} while the page offers ${describe(expected)}`
         );
         continue;
       }
-      if (String(action.button ?? "") !== String(expected.button ?? "Enter")) {
+      if (String(action.key ?? "") !== String(expected.button ?? "Enter")) {
         violations.push(
-          `step ${action.step}: used system_button ${action.button ?? "none"}; the page offers ${describe(expected)}`
+          `step ${action.step}: pressed ${action.key || "a key"}; the page offers ${expected.button ?? "Enter"}`
         );
         continue;
       }

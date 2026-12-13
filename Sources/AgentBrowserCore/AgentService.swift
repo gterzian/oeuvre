@@ -17,6 +17,9 @@ final class AgentService {
     private(set) var engine: EngineBridge?
     private(set) var captureService: CaptureService?
     private(set) var runtime: ModelRuntime?
+    /// The model the current runtime holds, so a root switch can tell whether
+    /// the new root's settings name a different one.
+    private var runtimeModelDirectory: URL?
     private(set) var currentLoop: AgentLoop?
     private(set) var currentRun: URL?
     private(set) var lastError: String?
@@ -115,17 +118,9 @@ final class AgentService {
             }
             self.engine = bridge
             self.captureService = capture
-            let modelRuntime = ModelRuntime(
-                configuration: .init(
-                    modelDirectory: model,
-                    maxTokens: LaunchOptions.shared.maxTokens ?? settings.maxTokens
-                        ?? ModelRuntime.Configuration.defaultMaxTokens,
-                    temperature: 0.2,
-                    thinking: settings.thinkingEnabled,
-                    imageDimension: MobilePrompt.captureDimension
-                )
-            )
+            let modelRuntime = makeRuntime(modelDirectory: model)
             self.runtime = modelRuntime
+            self.runtimeModelDirectory = model.standardizedFileURL
             _ = bridge.start(url: "about:blank")
             Task.detached { [weak self] in
                 do {
@@ -203,11 +198,16 @@ final class AgentService {
         captureService.updateViewport(viewport, grid: grid)
         captureService.resetPointer()
         captureService.setOverlayEnabled(false)
+        // One prompt serves demonstrations, training, evaluation and ordinary
+        // runs; review runs judge the same behaviour, so they share it.
         let prompt: String
+        let contract: String
         do {
-            prompt = review
-                ? try MobilePrompt.reviewPrompt()
-                : try MobilePrompt.systemPrompt()
+            prompt = try ScreenPrompt.systemPrompt()
+            contract = try ScreenPrompt.fingerprint(
+                prompt: prompt,
+                tools: ScreenCallParser.specs
+            )
         } catch {
             AgentLog.write(
                 "system prompt load failed operation=start-task: \(error.localizedDescription)"
@@ -236,6 +236,7 @@ final class AgentService {
             grid: grid,
             viewport: viewport
         )
+        record.contractFingerprint = contract
         record.adapterExplicit = teacher || adapter != nil
         record.lastURL = url ?? engine.url
         record.taskStartedAt = Date()
@@ -298,7 +299,7 @@ final class AgentService {
         loop.onStatusChanged = { [weak self] status, reply in
             Task { @MainActor in
                 self?.onStatus?(status, reply)
-                if status == .finished || status == .stopped || status == .reviewed {
+                if status == .finished || status == .stopped || status == .declined {
                     self?.activity.isRunning = false
                     self?.engine?.setNavigationScope(nil)
                     if self?.hasAuthorizedCDPClient == true {
@@ -639,6 +640,7 @@ final class AgentService {
         settingsStore.reload()
         settingsBox.settings = settingsStore.settings
         adapterStore.reload()
+        reloadRuntimeIfModelChanged()
         if let loadError = settingsStore.loadError {
             AgentLog.write(
                 "data root switched path=\(url.path) settings unreadable: \(loadError.localizedDescription)"
@@ -682,6 +684,15 @@ final class AgentService {
             dataDirectory.map { NSString(string: $0).expandingTildeInPath }
             ?? AppPaths.root.standardizedFileURL.path
         setenv("AGENT_BROWSER_DATA_DIR", expanded, 1)
+        // The engine fixes its allowed file roots when it starts, and a client
+        // can move the app to another root afterwards. Allow the repository's
+        // whole data tree so the policy covers every root the app may enter:
+        // the launch root's own environments directory is added by the engine.
+        var fileRoots = [URL(fileURLWithPath: expanded).appendingPathComponent("environments").path]
+        if let repositoryData = AppPaths.repositoryDataRoot {
+            fileRoots.append(repositoryData.path)
+        }
+        setenv("AGENT_BROWSER_ALLOWED_FILE_ROOTS", fileRoots.joined(separator: ","), 1)
         setenv(
             "AGENT_BROWSER_CDP_FULL_ACCESS",
             LaunchOptions.shared.cdpFullAccess ? "1" : "0",
@@ -691,6 +702,44 @@ final class AgentService {
         if LaunchOptions.shared.unfusedGDN {
             setenv("MLX_QWEN_FOUR_GDN", "0", 1)
         }
+    }
+
+    /// The runtime reads its model, token budget and thinking flag from the
+    /// root's settings, so a root that names another model gets another
+    /// runtime instead of the previous root's weights.
+    private func makeRuntime(modelDirectory: URL) -> ModelRuntime {
+        ModelRuntime(
+            configuration: .init(
+                modelDirectory: modelDirectory,
+                maxTokens: LaunchOptions.shared.maxTokens ?? settings.maxTokens
+                    ?? ModelRuntime.Configuration.defaultMaxTokens,
+                temperature: 0.2,
+                thinking: settings.thinkingEnabled,
+                imageDimension: ScreenPrompt.captureDimension
+            )
+        )
+    }
+
+    private func reloadRuntimeIfModelChanged() {
+        guard runtime != nil, let current = runtimeModelDirectory else { return }
+        guard let next = try? resolveModelDirectory(),
+              next.standardizedFileURL != current.standardizedFileURL
+        else { return }
+        do {
+            try ModelRuntime.validateAdapterEnvironment(
+                adapterID: settings.adapterID,
+                modelDirectory: next,
+                trainingEnabled: settings.trainingEnabled
+            )
+        } catch {
+            AgentLog.write(
+                "model switch refused path=\(next.path): \(error.localizedDescription)"
+            )
+            return
+        }
+        runtime = makeRuntime(modelDirectory: next)
+        runtimeModelDirectory = next.standardizedFileURL
+        AgentLog.write("model switched path=\(next.path)")
     }
 
     private func publishCDPMetadata() throws {
@@ -703,22 +752,27 @@ final class AgentService {
             "token": cdpToken,
             "fullAccess": LaunchOptions.shared.cdpFullAccess,
             "unfusedGDN": LaunchOptions.shared.unfusedGDN,
+            "pid": Int(ProcessInfo.processInfo.processIdentifier),
+            "dataRoot": AppPaths.root.path,
         ]
         let data = try JSONSerialization.data(
             withJSONObject: metadata,
             options: [.prettyPrinted, .sortedKeys]
         )
-        try FS.atomicWrite(data, to: AppPaths.cdpMetadataFile)
-        try FileManager.default.setAttributes(
-            [.posixPermissions: 0o600],
-            ofItemAtPath: AppPaths.cdpMetadataFile.path
-        )
+        for file in [AppPaths.cdpMetadataFile, AppPaths.cdpRendezvousFile] {
+            try FS.atomicWrite(data, to: file)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: file.path
+            )
+        }
     }
 
     private func removeCDPMetadata() {
         do {
-            if FileManager.default.fileExists(atPath: AppPaths.cdpMetadataFile.path) {
-                try FileManager.default.removeItem(at: AppPaths.cdpMetadataFile)
+            for file in [AppPaths.cdpMetadataFile, AppPaths.cdpRendezvousFile]
+            where FileManager.default.fileExists(atPath: file.path) {
+                try FileManager.default.removeItem(at: file)
             }
         } catch {
             AgentLog.write(

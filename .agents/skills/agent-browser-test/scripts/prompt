@@ -75,7 +75,7 @@ if (started?.error) {
 // connection: a second authorized client can consume it, and the run then has
 // no notification at all. The state read is the fallback, so a missed event
 // costs a poll interval instead of the whole timeout.
-const terminal = new Set(["finished", "stopped", "reviewed"]);
+const terminal = new Set(["finished", "stopped", "declined"]);
 const deadline = Date.now() + timeoutSeconds * 1000;
 let state = {};
 let lastStateCheck = 0;
