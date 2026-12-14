@@ -9,11 +9,11 @@ from its own verified runs, without a person driving every page.
 ## The loop
 
 One task is one episode. The app opens a page, records the task, captures the
-bare page, and lets the model choose one `mobile_use` call per turn. The call
-is delivered to the engine, the page settles, a new screenshot is attached to
-the tool result, and the next turn reads that result. The episode ends when the
-model calls `terminate` or the harness reaches a turn, action, time or
-repeated-state budget.
+bare page, and lets the model choose one `act` call per turn. The call is
+delivered to the engine, the page settles, a new screenshot is attached to the
+tool result, and the next turn reads that result. The episode ends when the
+model calls `act` with action `finish` or the harness reaches a turn, action,
+time or repeated-state budget.
 
 Every run is a directory:
 
@@ -31,10 +31,14 @@ required check, a rating of at least 50 and a complete step review.
 
 ## One protocol
 
-There is one action vocabulary: `mobile_use`, declared by the system prompt
-itself. The prompt is `Sources/AgentBrowserCore/Resources/MobilePrompt.txt`,
-read from the app bundle. Because it declares the tool, the runtime passes no
-separate tool specification.
+There is one action vocabulary: a single `act` function carrying an `action`
+name. `ScreenPrompt` renders its declaration into the prompt from
+`ScreenCallParser`'s own table so the prompt and the parser cannot drift, and
+the prose lives in `Sources/AgentBrowserCore/Resources/SystemPrompt.txt`. The
+declaration travels in the prompt text rather than through the chat template's
+tool channel: the template path validates every generated token against the
+schema and measured about a sixteenth of the decode rate of the same prompt
+with the declaration inlined.
 
 The model sees the bare composed page resized to 999 points on its longest
 edge. Coordinates are absolute points in a 999 by 999 screen and map
@@ -46,13 +50,15 @@ Actions:
 
 | action | delivered |
 | --- | --- |
-| `click`, `long_press` | pointer events at the mapped point |
-| `swipe` | a pointer drag; if the document's scroll offset did not move, the same gesture turns the wheel, so a tall page is reachable |
+| `click`, `hold` | pointer events at the mapped point; `hold` keeps pressing for `time` seconds |
+| `drag` | a pointer drag from `coordinate` to `coordinate2`; if the document's scroll offset did not move, the same gesture turns the wheel, so a tall page is reachable |
+| `scroll` | wheel events at `coordinate` in `direction`, `amount` notches |
 | `type` | key events after the focused element is checked to accept text |
-| `answer` | recorded in the tool result; the episode continues |
-| `system_button` | Back, Home, Menu or Enter through history or keys |
+| `press` | a keyboard key, such as Enter, Tab or Escape |
+| `back` | the previous view, through `history.back()` |
 | `wait` | a pause, with a capture after it |
-| `terminate` | ends the episode with success or failure |
+| `critique` | records a rule, a control and a problem in the tool result; the episode continues |
+| `finish` | ends the episode with `status` `done`, `declined` or `stuck` and a `message` |
 
 `Actions.swift` owns delivery. `AgentLoop.swift` owns the turn, the budgets,
 the receipts and the capture that follows a call. The page-side observer names
@@ -61,51 +67,19 @@ does not expose `document.activeElement` or implement `focus()`.
 
 ## Page review
 
-A task can run in review mode. The prompt asks the model to judge the page
-before acting: if the next step is not obvious — unlabelled controls, equally
-likely choices, a required control hidden or disabled without explanation, an
-ambiguous confirmation — it calls `mobile_use action=critique` with the
-problem, why it is ambiguous, and the smallest fix. The run ends `reviewed`,
-which is a completed review, not a failed task.
+A page is reviewed before its runs may train. `scripts/curriculum/review.mjs`
+runs the model under the same contract as any task and reads the outcome: a
+`finish` with status `declined` is its report that the page is unclear and is
+written to `review.json` as `revise` with the reply as the critique; a run that
+ends `done` and passes the page's own checks is `clear`; anything else is
+`failed`. The coding agent treats `revise` as a request to change the page and
+runs the review again; `clear` makes the page eligible for demonstrations.
 
-`review.json` beside the environment records `clear`, `revise` or `failed`.
-The coding agent treats `revise` as a request to change the page and runs the
-review again; `clear` makes the page eligible for demonstrations and training.
-A generated page is training data only after a `clear` review, so confusing
-pages are revised rather than learned as if they were the task.
-
-### Pending: critique alongside completion
-
-Today a critique is terminal: it ends the run `reviewed`. That design fits a
-page gate — a reviewer decides whether a page may become training data — but it
-is not the behaviour the policy is for, and it produced one-sided supervision.
-Under the review prompt every training example is a critique, so the model has
-no example of judging a page clear and acting on it, and the first mixed
-adapter therefore critiqued nothing.
-
-The intended contract:
-
-- `critique` records the defect in the tool result and the episode continues,
-  like `answer`. A run may hold several critiques.
-- The review guidance asks for the most plausible reading of the page, acting
-  on it, and a report of what cost thought — not for a critique in place of
-  acting.
-- A run ends in one of three outcomes: completed clean, completed with
-  critiques, or declined with a reason.
-- A decline is reserved for a page where the plausible readings include an
-  irreversible or misleading outcome. The reason travels as `answer` followed
-  by `terminate status=failure`; `terminate` itself carries no text.
-- The page gate becomes "the run contains at least one critique", and one run
-  then yields both a completion target and a mid-episode critique target.
-- A page that admits a reading is not a failed page. Its run completes the task
-  and reports what cost thought, so it supplies completion turns as well as
-  critique turns — the rule "no completion turn from a revise page" holds only
-  while a critique ends the run.
-
-Completion is the primary capability and defect reporting is a second one with
-its own success criterion; a slow-learning critique must not hold up completion
-work. The consequence is that the loop's reviewer role belongs to whichever
-adapter won the defect-reporting criterion, and to the base policy until then.
+A critique demonstration is recorded on an unclear page by
+`scripts/curriculum/critique.mjs`: a teacher run whose scripted turns are a
+`critique` naming the rule, the control and the problem and then a `finish`
+declined. It is marked `critiqueDemo`, which is the one route that admits a run
+from a page whose review is not `clear`.
 
 ## Curriculum
 
@@ -124,10 +98,10 @@ no family and no layout, so an adapter cannot be promoted on the shapes it was
 trained on.
 
 `oracle.mjs` measures the pages with `getBoundingClientRect()`, chooses the
-control that advances the goal, and drives it with `mobile_use` calls through
+control that advances the goal, and drives it with `act` calls through
 `Agent.act`. Its text names the visible label and where the control is drawn,
 never its id or coordinates. The run is a real conversation, result line and
-capture, and it ends with `terminate`.
+capture, and it ends with `finish`.
 
 `propose.mjs` reads the model's solve rate per page, samples the pages near
 the middle of the band, and writes a mutation: a distractor, an outcome-only
@@ -136,9 +110,9 @@ small exploratory share. Teacher and oracle runs are excluded from the rate,
 so the proposer measures the policy rather than its own demonstrations.
 
 `critique.mjs` records a scripted critique demonstration on an unclear page.
-The teacher run uses review mode and submits a `mobile_use` critique; the
-environment's `review.json` becomes `revise`. Those runs are critique training
-examples, never completion examples.
+The teacher run records a `critique` call with its rule, control and problem
+and then declines the task; the environment's `review.json` becomes `revise`.
+Those runs are critique training examples, never completion examples.
 
 ### Pending: the rubric and defect ground truth
 
@@ -163,24 +137,21 @@ recall figure is quoted.
 
 ## Training
 
-The policy has two targets. On a `clear` page it must complete the task. On a
-`revise` page it must call `mobile_use action=critique` with concrete feedback
+The policy has two targets. On a `clear` page it must complete the task. On an
+unclear page it must record a critique with concrete feedback and decline
 instead of guessing. Completion examples come only from clear pages; critique
 examples come from revise pages. The same adapter learns both, and evaluation
 counts both completion and critique, plus false critiques on clear pages.
 
 The trainer freezes a session's examples before it starts. One example is one
 assistant turn; the window is prefilled as context and the loss covers only
-that turn. An `answer` turn is not an example: it is the agent talking, not the
-task closing, and a policy trained on it answers instead of terminating on a
-page whose task is already done — measured on the empty-state probe. The turn
-still appears in the run's transcript, so a model that answers before it
-terminates is recorded faithfully; it just is not a target. A turn that
-terminates the task is presented twice: the corpus holds few endings, and a
+that turn. An assistant turn with no tool call is not an example: it is the
+agent talking, not the task closing. A turn that
+finishes the task is presented twice: the corpus holds few endings, and a
 policy that rarely sees one pokes the page after the task is already done —
 measured on the empty-state probe, where the goal entry was reached and then a
-non-interactive element was pressed. A premature terminate fails every probe,
-so the repeat cannot buy a cheap success. A session hashes its dataset, records the seed, optimizer and step
+non-interactive element was pressed. A premature finish with status done fails
+every probe, so the repeat cannot buy a cheap success. A session hashes its dataset, records the seed, optimizer and step
 shape, and resumes from a checkpoint only when they match.
 
 A critique turn contains two kinds of token: the decision to call the action
@@ -270,7 +241,7 @@ keep the agent anchored to what is on the screen.
   screens — one button, one checkbox, a bare text field, a settings list, an
   empty state, a snapshot of a real page — runs against the base model and every
   candidate. Each run records four things: every action targets an element
-  visible on the screen; a `terminate success` claim matches the page state; the
+  visible on the screen; a `finish` done claim matches the page state; the
   turn count stays near the minimum for the task; the episode ends once the goal
   is visible. An action on an element absent from the screen, text typed that
   the task does not mention, and a step through a flow the page does not offer
@@ -278,10 +249,10 @@ keep the agent anchored to what is on the screen.
 
 All four have machinery: the page writes its own goal entry, `verify` reports
 `pointerMissShare` for presses that reached no element, a `budget` check bounds
-turns, and a `flow` check reads the run's `mobile_use` calls against the steps
-the probe declares. A press on a control the page does not offer, a press
-that reached no element, text the task does not mention and a `terminate
-success` before the goal entry are hallucinations; a press on a control the
+turns, and a `flow` check reads the run's `act` calls against the steps the
+probe declares. A press on a control the page does not offer, a press that
+reached no element, text the task does not mention and a `finish` with status
+done before the goal entry are hallucinations; a press on a control the
 page draws but the task does not need is a wrong step the turn budget covers,
 and one taken after the flow ends is recorded separately. `verify` writes the
 counts and `run-suite` compares them with the base numbers in the suite's

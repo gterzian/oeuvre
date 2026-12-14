@@ -76,10 +76,12 @@
   carries reasoning is frozen by a session that runs with the block open. One
   root per setting; a trained root holds a candidate and is never reused.
 - `teacher.mjs` records a teacher run through the app's `Agent` domain.
-  `start` creates the task, `act --file <call.json>` submits one `mobile_use`
-  call with its grounded reasoning through the same pointer, result-line and
-  capture path the model uses, and `finish` closes the run. The examples are
-  real observations, so the trainer learns the harness's own formats.
+  `start` creates the task, `act --file <call.json>` submits one `act` call
+  with its grounded reasoning through the same pointer, result-line and capture
+  path the model uses, and an `act` that ends the task (a `finish`) writes the
+  record and run identity in place of a separate `finish`. A teacher run is
+  rated like any other before the trainer admits it. The examples are real
+  observations, so the trainer learns the harness's own formats.
 - `curriculum/` generates seeded pages, demonstrates them with a scripted
   oracle and proposes mutations of the pages the model only sometimes solves.
   Its `README.md` owns the commands, the train/held-out split and the

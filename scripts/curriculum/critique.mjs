@@ -1,14 +1,16 @@
 #!/usr/bin/env node
 // Record a scripted critique demonstration on an unclear page.
 //
-// The teacher run uses review mode, so a mobile_use critique call ends the run
-// `reviewed`. The critique is the training target: it teaches the policy to
-// report a page problem instead of guessing. The environment's review.json is
-// marked `revise`, and the coding agent uses the text to change the page.
+// The teacher run records a `critique` call naming the rule, the control and
+// the problem, then ends the task `declined` with the reason. Both turns are the
+// training target: they teach the policy to report a page problem instead of
+// guessing. The environment's review.json is marked `revise`, and the coding
+// agent uses the text to change the page.
 //
 // Usage:
 //   node scripts/curriculum/critique.mjs <environment> \
-//     --review "<what is unclear and the smallest fix>" \
+//     --rule unusable --control "Delete draft" \
+//     --problem "<what is unclear and the smallest fix>" \
 //     --thinking "<why the page is unclear>" \
 //     [--task "<task>"] [--timeout 180]
 
@@ -62,8 +64,11 @@ function option(optionName, fallback) {
   return index >= 0 && args[index + 1] ? args[index + 1] : fallback;
 }
 const timeoutSeconds = Number(option("timeout", 180));
-const review = option("review", "");
-const thinking = option("thinking", review);
+const rule = option("rule", "");
+const control = option("control", "");
+const problem = option("problem", "");
+const thinking = option("thinking", problem);
+const declineMessage = option("decline", problem);
 
 async function navigate(client, url) {
   for (let attempt = 0; attempt < 40; attempt += 1) {
@@ -100,9 +105,9 @@ async function waitForState(client, predicate, timeoutMs = 60_000) {
 }
 
 async function main() {
-  if (!name || !review) {
+  if (!name || !rule || !control || !problem) {
     console.error(
-      "Usage: node scripts/curriculum/critique.mjs <environment> --review \"<critique>\" [--thinking \"<thought>\"]"
+      "Usage: node scripts/curriculum/critique.mjs <environment> --rule <rule> --control \"<label>\" --problem \"<critique>\" [--thinking \"<thought>\"]"
     );
     process.exit(2);
   }
@@ -156,20 +161,36 @@ async function main() {
     await writeJSON(join(environment, "last-launch.json"), runMeta);
     await setCurrentRun(runMeta);
 
+    const before = await client.send("Agent.getState");
+    const beforeCount = (before.steps ?? []).length;
     await client.send("Agent.act", {
       action: "critique",
-      text: review,
+      rule,
+      control,
+      problem,
       thinking,
+    });
+    // A critique reports a problem and the run continues; the demonstration
+    // ends with the refused task, which is the second half of the target.
+    await waitForState(
+      client,
+      (current) => (current.steps ?? []).length > beforeCount,
+      60_000
+    );
+    await client.send("Agent.act", {
+      action: "finish",
+      status: "declined",
+      message: declineMessage,
     });
     const state = await waitForState(
       client,
       (current) =>
-        current.status === "reviewed"
-        || current.status === "finished"
+        current.status === "finished"
+        || current.status === "declined"
         || current.status === "stopped",
       60_000
     );
-    if (state.status !== "reviewed") {
+    if (state.status !== "declined") {
       throw new Error(`the critique ended as ${state.status}: ${state.finalReply}`);
     }
     const browserLog = await dumpBrowserLog(client, jsEval);
@@ -191,7 +212,7 @@ async function main() {
       finishedAt: new Date().toISOString(),
       timedOut: false,
       status: state.status,
-      finalReply: state.finalReply ?? review,
+      finalReply: state.finalReply ?? declineMessage,
       stepCount: state.stepCount ?? 0,
       turnCount: state.turnCount ?? 0,
       steps: state.steps ?? [],
@@ -246,7 +267,7 @@ async function main() {
       attemptID: record.attemptID,
       identityHash: identity.identityHash,
       verdict: "revise",
-      critique: review,
+      critique: problem,
       finalReply: record.finalReply,
       status: record.status,
       family: curriculum?.family ?? null,
@@ -255,7 +276,7 @@ async function main() {
       reviewedAt: new Date().toISOString(),
     };
     await writeJSON(join(environment, "review.json"), pageReview);
-    console.log(JSON.stringify({ name, verdict: "revise", runDir, critique: review }, null, 2));
+    console.log(JSON.stringify({ name, verdict: "revise", runDir, critique: problem }, null, 2));
   } finally {
     client.close();
   }

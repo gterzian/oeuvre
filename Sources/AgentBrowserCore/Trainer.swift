@@ -573,7 +573,7 @@ final class Trainer: @unchecked Sendable {
                     batchSize: 1,
                     randomSeed: session.randomSeed,
                     datasetHash: session.dataset.hash,
-                    tools: ScreenCallParser.specs,
+                    tools: [],
                     thinking: runtime.thinkingEnabled
                 ),
                 shouldStop: { [activity] in activity.isRunning || Task.isCancelled },
@@ -930,7 +930,7 @@ final class Trainer: @unchecked Sendable {
         // recorded under another contract cannot teach this one.
         let contractFingerprint = (try? ScreenPrompt.fingerprint(
             prompt: ScreenPrompt.systemPrompt(),
-            tools: ScreenCallParser.specs
+            tools: []
         )) ?? ""
         let experienceURL = AppPaths.adapters.appendingPathComponent("experience.json")
         var ledger = loadExperienceLedger(from: experienceURL)
@@ -971,7 +971,17 @@ final class Trainer: @unchecked Sendable {
                 continue
             }
             let ratingURL = run.appendingPathComponent("rating.json")
-            guard let ratingData = try? Data(contentsOf: ratingURL),
+            var ratingData = try? Data(contentsOf: ratingURL)
+            // A demonstration is authored by the coding agent, not judged by
+            // the model: there is no rating to wait for, and the call it wrote
+            // is the target. Every other run needs the rating before it can be
+            // eligible.
+            if ratingData == nil, ConversationStore.load(from: run)?.1.teacher == true {
+                ratingData = try? JSONSerialization.data(
+                    withJSONObject: ["score": 100, "teacher": true]
+                )
+            }
+            guard let ratingData,
                   let rating = try? JSONSerialization.jsonObject(with: ratingData) as? [String: Any],
                   let score = (rating["score"] as? NSNumber)?.doubleValue
             else {
@@ -1299,16 +1309,26 @@ final class Trainer: @unchecked Sendable {
         }
         let images = prefix.messages.last(where: { $0.isCapture })?.imagePaths ?? []
         // Critiques and endings are the rare turns the session repeats, so the
-        // step log carries each one apart from an ordinary action.
+        // step log carries each one apart from an ordinary action. Under the
+        // screen contract every call arrives as `act` with its action named in
+        // the arguments, so the name is read from there.
+        let actionNames = calls.map { call -> String in
+            guard call.name == "act",
+                  let data = call.argumentsJSON.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let action = object["action"] as? String
+            else { return call.name }
+            return action.lowercased()
+        }
         let turnType: String
-        if calls.contains(where: { $0.name == "critique" }) {
+        if actionNames.contains("critique") {
             turnType = "critique"
-        } else if calls.contains(where: { $0.name == "finish" }) {
+        } else if actionNames.contains("finish") {
             turnType = "finish"
         } else {
             turnType = "action"
         }
-        let isTerminate = calls.contains { $0.name == "finish" }
+        let isTerminate = actionNames.contains("finish")
         return TrainingExample(
             systemPrompt: entry.record.systemPrompt,
             messages: window,

@@ -38,9 +38,23 @@ export function screenActions(conversation) {
     }
   }
   const actions = [];
+  const point = (value) => {
+    if (Array.isArray(value) && value.length >= 2) {
+      return { x: Number(value[0]), y: Number(value[1]) };
+    }
+    if (typeof value === "string") {
+      const parts = value.replace(/[()\[\]\s]/g, "").split(",");
+      if (parts.length >= 2 && Number.isFinite(Number(parts[0])) && Number.isFinite(Number(parts[1]))) {
+        return { x: Number(parts[0]), y: Number(parts[1]) };
+      }
+    }
+    return null;
+  };
   for (const message of conversation?.messages ?? []) {
     if (message.role !== "assistant") continue;
-    const call = (message.toolCalls ?? []).find((candidate) => SCREEN_FUNCTIONS.has(candidate.name));
+    const call = (message.toolCalls ?? []).find(
+      (candidate) => candidate.name === "act" || SCREEN_FUNCTIONS.has(candidate.name)
+    );
     if (!call) continue;
     let argumentsJSON = {};
     try {
@@ -48,19 +62,23 @@ export function screenActions(conversation) {
     } catch {
       argumentsJSON = {};
     }
+    // `act` carries the action name in its arguments; the ten individual
+    // functions carry it as the function name.
+    const actionName = call.name === "act"
+      ? String(argumentsJSON.action ?? "").toLowerCase()
+      : call.name;
+    if (!SCREEN_FUNCTIONS.has(actionName)) continue;
     const result = results.get(message.step) ?? "";
-    const point = (value) => {
-      if (Array.isArray(value)) return { x: Number(value[0]), y: Number(value[1]) };
-      return null;
-    };
     actions.push({
       step: message.step,
-      action: call.name,
+      action: actionName,
       target: parsePressTarget(result),
-      from: point(argumentsJSON.from),
-      to: point(argumentsJSON.to),
+      from: point(argumentsJSON.from ?? argumentsJSON.coordinate),
+      to: point(argumentsJSON.to ?? argumentsJSON.coordinate2),
       text: typeof argumentsJSON.text === "string" ? argumentsJSON.text : "",
-      key: typeof argumentsJSON.key === "string" ? argumentsJSON.key : "",
+      key: typeof (argumentsJSON.key ?? argumentsJSON.button) === "string"
+        ? String(argumentsJSON.key ?? argumentsJSON.button)
+        : "",
       direction: argumentsJSON.direction,
       status: argumentsJSON.status,
       message: typeof argumentsJSON.message === "string" ? argumentsJSON.message : "",

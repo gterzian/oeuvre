@@ -26,21 +26,23 @@ set without hand-building every app.
   page's does. The pages are written, not committed: the bank is code, the
   environment is a round artifact.
 - `oracle.mjs` reads `curriculum.json`, measures each control through the
-  page, and drives it with `mobile_use` calls through `Agent.act`. Its thought
+  page, and drives it with `act` calls through `Agent.act`. Its thought
   text names the control's visible label and where it is drawn, never its id
   or coordinates. The app's `getBoundingClientRect` implementation provides
   the rect; the 1280 by 720 app viewport maps proportionally into the 999
   point screen.
-- `review.mjs` runs a page in review mode. The model may complete it, or it may
-  call `mobile_use action=critique` when the page makes the next step unclear.
-  That ends the run `reviewed`, writes `review.json` beside the environment,
-  and prints `REVISE` with the feedback. A page is training-eligible only after
-  a review records `clear`; a `revise` is a request to the coding agent that
+- `review.mjs` runs a page with `review: true` on the run. A `finish` with
+  status `declined` is the model reporting that the page is unclear: the reply
+  is written to `review.json` beside the environment with verdict `revise` and
+  printed as `REVISE`. A run that ends `done` and passes the page's checks is
+  `CLEAR`; anything else is `FAILED`. A page is training-eligible only after a
+  review records `clear`; a `revise` is a request to the coding agent that
   wrote the page, not a failed task.
-- `critique.mjs` records a scripted critique demonstration on an unclear page.
-  It starts a teacher run in review mode and submits a `mobile_use` critique,
-  so the run ends `reviewed` and its target is the critique turn. The page's
-  `review.json` becomes `revise`.
+- `critique.mjs` records a scripted critique demonstration on an unclear page:
+  `--rule`, `--control` and `--problem` are the critique call, then a `finish`
+  with status `declined` closes the task. The run is marked `critiqueDemo`, the
+  one route that admits a run from a page whose review is not `clear`, and the
+  page's `review.json` becomes `revise`.
 - `propose.mjs` counts only model runs (teacher and oracle runs are excluded),
   samples pages whose solve rate is near the middle of the band, and writes a
   mutation: `distractor` adds a control that does not advance the goal,
@@ -68,7 +70,7 @@ for name in <clear-mid-band-pages>; do
 done
 # Record critique demonstrations on the unclear pages:
 node scripts/curriculum/critique.mjs design-review \
-  --review "..." --thinking "..."
+  --rule label --control "Info" --problem "..." --thinking "..."
 # Run the model on the same pages with the agent-browser-test skill, then:
 node scripts/curriculum/propose.mjs --round 1 --count 2
 ```
@@ -76,7 +78,7 @@ node scripts/curriculum/propose.mjs --round 1 --count 2
 The oracle run is a teacher run: it records a real conversation, a bound
 identity, a verifier report, a step review and a rating, so it enters the
 trainer without a hand-written trajectory. Its `Thought:` text is the target
-the mobile prompt asks for, and every action is a real `mobile_use` call. A
+the mobile prompt asks for, and every action is a real `act` call. A
 held-out environment is the exception: its identity is `split: test` with
 `trainingAllowed: false`, and the oracle does not rate it, so a run on the
 guard set is evidence and never a demonstration.
@@ -224,7 +226,7 @@ swallow the next press. `ENGINE-GAPS.md` records the evidence for all three.
 
 ## Scrolling
 
-A page taller than the viewport is reached with `mobile_use swipe`. The
+A page taller than the viewport is reached with `act swipe`. The
 harness delivers the drag first; when the document's scroll offset did not
 move, it turns the same gesture into a wheel event, because formal-web's
 pointer path does not scroll a document by itself. The result line still names

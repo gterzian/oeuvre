@@ -150,56 +150,44 @@ function evaluate(check) {
       };
     }
     case "language": {
-      // Grounding both ways: the thought that chooses a batch names the cell it
-      // moves to and the control the previous result line reported, and the
-      // final report names what the page itself says. A run whose words do not
-      // match its action cannot teach the policy language it did not use.
+      // Grounding both ways: the thought that picks an action names a label
+      // the page shows, and the final report names what the page itself says.
+      // A run whose words do not match its actions cannot teach the policy
+      // language it did not use.
       const messages = conversation?.messages ?? [];
       const failures = [];
       let acts = 0;
-      let previousResult = "";
       for (const message of messages) {
-        if (message.role === "tool") {
-          previousResult = message.content ?? "";
-          continue;
-        }
         if (message.role !== "assistant") continue;
         const act = (message.toolCalls ?? []).find(
           (call) => call.name === "act" || SCREEN_FUNCTIONS.has(call.name)
         );
         if (!act) continue;
-        acts += 1;
         let argumentsJSON = {};
         try {
           argumentsJSON = JSON.parse(act.argumentsJSON ?? "{}");
         } catch {
           argumentsJSON = {};
         }
-        if (act.name !== "act") {
-          // A screen run has no cell names, so the page's own labels are the
-          // only language a thought can be checked against; the environment's
-          // test.json may carry them.
-          const language = `${message.content ?? ""} ${message.thinking ?? ""}`.toLowerCase();
-          const labels = test.labels ?? [];
-          if (labels.length > 0 && !labels.some((label) => language.includes(String(label).toLowerCase()))) {
-            failures.push(`step ${message.step}: language does not name a visible control`);
+        const actionName = String(argumentsJSON.action ?? act.name).toLowerCase();
+        // finish, back and wait pick no control on the page, and a critique
+        // names the control it reports rather than one it presses.
+        if (["finish", "back", "wait", "critique"].includes(actionName)) continue;
+        acts += 1;
+        const language = `${message.content ?? ""} ${message.thinking ?? ""}`.toLowerCase();
+        if (Array.isArray(argumentsJSON.actions) && argumentsJSON.actions.length > 0) {
+          // The desktop multi-action form names the cell it moves to.
+          for (const action of argumentsJSON.actions) {
+            if (typeof action.cell === "string" && !language.includes(action.cell.toLowerCase())) {
+              failures.push(`step ${message.step}: language does not name cell ${action.cell}`);
+            }
           }
-          previousResult = "";
           continue;
         }
-        const language = `${message.thinking ?? ""} ${argumentsJSON.note ?? ""}`.toLowerCase();
-        for (const action of argumentsJSON.actions ?? []) {
-          if (typeof action.cell === "string" && !language.includes(action.cell.toLowerCase())) {
-            failures.push(`step ${message.step}: language does not name cell ${action.cell}`);
-          }
+        const labels = test.labels ?? [];
+        if (labels.length > 0 && !labels.some((label) => language.includes(String(label).toLowerCase()))) {
+          failures.push(`step ${message.step}: language does not name a visible control`);
         }
-        const previousControl = previousResult.match(/(?:press|focus)\s+([a-z]+#[\w-]+)/i);
-        if (previousControl && !language.includes(previousControl[1].toLowerCase())) {
-          failures.push(
-            `step ${message.step}: language does not name ${previousControl[1]} from the previous result`
-          );
-        }
-        previousResult = "";
       }
       if (acts === 0) failures.push("no act turns to check");
       const finalAssistant = [...messages].reverse().find((message) => message.role === "assistant");

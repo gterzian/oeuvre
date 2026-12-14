@@ -7,10 +7,12 @@
   be extended by a turn whose suffix carries a capture.
 - `AgentBrowserCore/` is the harness: the engine bridge, the layer store and
   capture service, actions, the loop, the conversation file, the CDP `Agent`
-  domain, the trainer, and the AppKit window. `MobileProtocol.swift` holds the
-  `mobile_use` vocabulary: the prompt loader, the argument reader, and the
-  999-point screen-to-viewport map. The prompt itself is
-  `Resources/MobilePrompt.txt`, copied into the app bundle as a resource.
+  domain, the trainer, and the AppKit window. `ScreenProtocol.swift` holds the
+  screen contract: `ScreenPrompt` renders the one `act` function declaration
+  into the prompt from `ScreenCallParser.specs` and fingerprints prompt plus
+  declarations, and the parser reads each action into a `ScreenCall` in the
+  999-point screen space. `Resources/SystemPrompt.txt` is the prose part of
+  the prompt, copied into the app bundle as a resource.
 - `AgentBrowser/` is the executable entry point.
 
 The main window shows the agent's frames and the session transcript, and has no

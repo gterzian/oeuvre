@@ -221,7 +221,7 @@ function mobileConversation(calls) {
     messages.push({
       role: "assistant",
       step,
-      toolCalls: [{ name: "mobile_use", argumentsJSON: JSON.stringify(call.arguments) }],
+      toolCalls: [{ name: "act", argumentsJSON: JSON.stringify(call.arguments) }],
     });
     messages.push({ role: "tool", step, content: call.result });
   });
@@ -238,7 +238,7 @@ test("the flow check counts a step the page does not offer", async () => {
 
   const clean = mobileConversation([
     { arguments: { action: "click", coordinate: [100, 100] }, result: clicked("button#archive") },
-    { arguments: { action: "terminate", status: "success" }, result: "terminate success" },
+    { arguments: { action: "finish", status: "success" }, result: "terminate success" },
   ]);
   assert.equal(
     evaluateFlow({ flow, goalReached: true, actions: mobileActions(clean) }).count,
@@ -289,13 +289,13 @@ test("the flow check counts typed text the task does not mention and a false suc
   const flow = [
     { action: "click", targets: ["input#project"] },
     { action: "type", text: ["Harbour"] },
-    { action: "system_button", button: "Enter" },
+    { action: "press", button: "Enter" },
   ];
   const mentioned = mobileConversation([
     { arguments: { action: "click", coordinate: [100, 100] }, result: clicked("input#project") },
     { arguments: { action: "type", text: "Harbour" }, result: "1 type Harbour: delivered\npress none" },
-    { arguments: { action: "system_button", button: "Enter" }, result: "1 key Enter: delivered\npress none" },
-    { arguments: { action: "terminate", status: "success" }, result: "terminate success" },
+    { arguments: { action: "press", button: "Enter" }, result: "1 key Enter: delivered\npress none" },
+    { arguments: { action: "finish", status: "success" }, result: "terminate success" },
   ]);
   assert.equal(
     evaluateFlow({ flow, mentions: ["Harbour"], goalReached: true, actions: mobileActions(mentioned) }).count,
@@ -316,7 +316,7 @@ test("the flow check counts typed text the task does not mention and a false suc
   assert.match(text.violations[0], /which the task does not mention/);
 
   const falseSuccess = mobileConversation([
-    { arguments: { action: "terminate", status: "success" }, result: "terminate success" },
+    { arguments: { action: "finish", status: "success" }, result: "terminate success" },
   ]);
   const claim = evaluateFlow({ flow, goalReached: false, actions: mobileActions(falseSuccess) });
   assert.equal(claim.count, 1);

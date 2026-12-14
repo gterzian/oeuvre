@@ -120,17 +120,42 @@ the reply that ends a task appear as `session` lines.
 
 ## Protocol
 
-A task runs under one action vocabulary: `mobile_use`, declared by the system
-prompt itself. The prompt is the OpenMobile-2 snapshot's text verbatim, kept in
-`Sources/AgentBrowserCore/Resources/MobilePrompt.txt` and read from the app
-bundle; because it declares the tool, the runtime passes no separate tool spec
-and the template renders the declaration once. There is no protocol setting,
-no `--protocol` flag and no grid: the model receives the bare composed page,
-resized to 999 points on its longest edge, and names absolute points in a 999
-by 999 screen. `MobileActionParser` maps those points proportionally onto the
-1280 by 720 viewport, so a 16:9 page and a square one use the same normalized
-space. `Qwen3.5-9B-4bit` completes `examples/accept-terms` under this contract
-with no adapter.
+A task runs under one action vocabulary: a single `act` function carrying an
+`action` name. `Sources/AgentBrowserCore/ScreenProtocol.swift` renders its
+declaration into the prompt's `<tools>` block from the parser's own table, and
+`Sources/AgentBrowserCore/Resources/SystemPrompt.txt` holds the prose.
+The runtime passes no separate tool specification (`tools: []`): the template
+path validates every generated token against the schema and costs about thirty
+times the decode rate, while the declaration in the prompt decodes at
+hundreds of tokens per second. There is no protocol setting, no `--protocol`
+flag and no grid: the model receives the bare composed page, resized to 999
+points on its longest edge, and names absolute points in a 999 by 999 screen.
+`ScreenCallParser.viewportPoint` maps them proportionally onto the 1280 by 720
+viewport, so a 16:9 page and a square one use the same normalized space. Every
+run records a `contractFingerprint` — the prompt plus the declarations, with no
+tool list — and the trainer rejects runs recorded under another contract.
+
+The ten actions and what they deliver:
+
+| `act` action | delivered |
+| --- | --- |
+| `click` | pointer move, down and up at the mapped point |
+| `hold` | pointer down, hold for `time` seconds, pointer up |
+| `drag` | pointer drag from `coordinate` to `coordinate2`; when the drag did not move the document, the same gesture turns into a wheel event so a page taller than the viewport can be reached |
+| `scroll` | wheel events at `coordinate` in `direction`, `amount` notches of 120 points |
+| `type` | keyboard events, after the focus check below |
+| `press` | the keyboard key in `button`, such as Enter, Tab or Escape |
+| `back` | `history.back()`, because the engine has no back input |
+| `wait` | a wait of `time` seconds |
+| `critique` | records `rule`, `control` and `problem` in the tool result; the task continues |
+| `finish` | ends the task with `status` `done`, `declined` or `stuck` and a `message` |
+
+`critique` does not end the run: it names the design rule (`ScreenRubric`),
+the visible label of the control and what costs the person thought.
+`declined` is a task status of its own — the policy refused the task because a
+plausible reading could cause an irreversible or misleading result, and the
+message carries the reason. The old snapshot spellings `success` and `failure`
+are accepted on `finish` and map to `done` and `stuck`.
 
 The initial screenshot rides on the first user message, and every result's
 screenshot rides on its tool message, because that is where the prompt says the
@@ -138,24 +163,6 @@ environment puts it; `StoredMessage.chatMessage` renders tool images inside the
 tool response. The conversation window keeps an older tool message's text while
 stripping only its image, and the task message is pinned so the initial
 screenshot survives trimming and the task text is never dropped.
-
-The eight actions map onto the UI events the engine delivers:
-
-| `mobile_use` | delivered |
-| --- | --- |
-| `click` | pointer move, down and up at the mapped point |
-| `long_press` | pointer down, hold for `time`, pointer up |
-| `swipe` | pointer drag from `coordinate` to `coordinate2`; when the drag did not move the document, the same gesture turns into a wheel event so a page taller than the viewport can be reached |
-| `type` | keyboard events, after the focus check below |
-| `answer` | recorded in the tool result; the task continues |
-| `critique` | ends a review run with design feedback; it is not a failed task |
-| `system_button` Back | `history.back()`, because the engine has no back input |
-| `system_button` Home / Menu / Enter | the Home, Escape and Enter keys |
-| `wait` | a wait of `time` seconds |
-| `terminate` | closes the task `success` as finished or `failure` as stopped |
-
-`answer` does not end a task: the prompt asks for `terminate` to close it. The
-report is the terminate call's status, since that call carries no text.
 
 Keystrokes go to whatever has focus, so a `type` that follows no press is
 refused before it runs: when a call has delivered no `click`, the harness asks
@@ -186,42 +193,24 @@ AGENT_BROWSER_MODEL=$HOME/Projects/Models/<snapshot>-4bit \
 
 ## Page review
 
-A page can be run in review mode: the mobile prompt gains a short section that
-asks the model to judge the page before acting. If the next step is not obvious
-— an unlabelled control, two equally likely choices, a required control hidden
-or disabled without a visible reason, an ambiguous confirmation — the model
-calls `mobile_use` with `action: "critique"` and a concrete review instead of
-guessing. The run ends `reviewed`, not `stopped` or `failed`, and its reply is
-written to `review.json` beside the environment. That is a completed review,
-not a task failure, and the coding agent uses the text to revise the page.
-
-`scripts/curriculum/review.mjs <environment>` runs this review for a generated
-page, or for a hand-written page with `--task`. It writes the run, the review
-and a ledger entry. A verdict of `clear` means the model completed the task and
-the page's own goal check passed; `revise` carries the critique; `failed` means
-the model ended without either. Training data is admitted only after a
-generated page's review is `clear`, so a page that confuses the agent is
-revised before its runs can teach anything.
-
-The base 9B review on a deliberately ambiguous page did not use the escape
-hatch: it typed into a field labelled "Value", pressed one of two identical
-"Continue" buttons and reported success; the review recorded `failed`, not
-`revise`. The action parses and the review prompt declares it, so the behaviour
-is trainable; nine scripted critique demonstrations were recorded and the first
-mixed adapter still produced none on held-out pages (see below).
-
-A critique currently ends the run. The intended contract makes it a report
-that rides alongside the task — recorded, non-terminal, several per run — with
-a decline reserved for irreversible or misleading outcomes and always carrying
-a reason. `DESIGN.md` states the change, the three outcomes, and the evidence
-that produced it.
+`scripts/curriculum/review.mjs <environment>` runs the page with `review: true`
+recorded on the run. The model works under the same contract as any task; a
+`finish` with status `declined` is its report that the page is unclear, and the
+reply is written to `review.json` beside the environment as `revise`. A run
+that ends `done` and passes the page's own checks is `clear`; anything else is
+`failed`. Training data is admitted only after a page's review is `clear`, or
+for a critique demonstration, whose scripted run records a `critique` call and
+a `finish declined` and is marked `critiqueDemo`
+(`scripts/curriculum/critique.mjs <environment> --rule <rule> --control
+"<label>" --problem "<critique>"`). A page that confuses the agent is revised
+before its runs can teach anything.
 
 The loop is:
 
 1. the coding agent writes a page and a task;
-2. `review.mjs` asks the model to review and complete it;
+2. `review.mjs` runs the model on it;
 3. `revise` is feedback, not a loss — edit the page and run the review again;
-4. once `clear`, the oracle and model runs on that page can supply examples;
+4. once `clear`, teacher and oracle runs on that page can supply examples;
 5. `propose.mjs` mutates pages near the model's 50% band, and the same review
    gate applies to each proposal.
 
@@ -304,8 +293,8 @@ Pages are classified by their review:
 ### The loop
 
 1. The coding agent writes a page and task, by generator or by hand.
-2. `review.mjs` runs the page in review mode. The model either completes it or
-   calls `mobile_use action=critique`.
+2. `review.mjs` runs the page. The model either completes it or declines with
+   a critique.
 3. A `revise` verdict is feedback, not a loss: edit the page or the generator
    spec, then review again. A `clear` verdict makes the page eligible for
    completion demonstrations.

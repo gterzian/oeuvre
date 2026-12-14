@@ -5,7 +5,7 @@ the page keeps its own confirmation so a run can be read from the capture.
 
 - Site: `site/index.html`
 - Checks: `test.json` (`task_completed` with `accepted: true`, then a 10-turn budget)
-- Protocol: `mobile` (`mobile_use`, 999 by 999 screen coordinates)
+- Protocol: `mobile` (`act`, 999 by 999 screen coordinates)
 
 Install and run it:
 
@@ -37,7 +37,7 @@ prompt cache (`cached=0`), unfused GDN.
 
 Task: `Accept the terms on the page and submit.`
 
-| step | `mobile_use` | viewport point | page result |
+| step | `act` | viewport point | page result |
 | --- | --- | --- | --- |
 | 1 | `click [225, 308]` | `(288, 222)` | `press input#terms, focus current input#terms ... checked true` |
 | 2 | `click [509, 422]` | `(652, 304)` | `press button#submit`; capture reads `Terms accepted. Confirmation ACCEPT-7.` |
@@ -74,7 +74,7 @@ the task sounds like a store app. Keep mobile tasks literal.
 Four runs on 2026-12-08, same page, same prompt, same 999-point contract, and
 only the weights changed:
 
-| weights | run | first two `mobile_use` clicks | outcome |
+| weights | run | first two `act` clicks | outcome |
 | --- | --- | --- | --- |
 | `Qwen3.5-9B-4bit` (stock) | `20261208-182011-accept-terms-124D51` | `[290, 222]`, `[646, 304]` | `input#terms` then `button#submit`, `answer "Terms accepted. Confirmation ACCEPT-7."`, `terminate success`; `verify` 100% |
 | `OpenMobile-2-9B-4bit` | `20261208-171443-accept-terms-780DF8` | `[160, 631]`, `[641, 649]` | `press html`, `confidence=low`, checkbox never checked |
@@ -107,7 +107,7 @@ Face, then `scripts/convert-model.sh` with the bit width as its third argument.
 - `verify`'s `language` check has a mobile branch only when an environment
   declares visible labels in `test.json`; this page declares none, so its runs
   are scored by the goal check alone.
-- The trainer speaks `mobile_use`. A mobile trajectory now enters a mobile
+- The trainer speaks `act`. A mobile trajectory now enters a mobile
   training session; the desktop `act` path and its prompt are gone.
 - `run-app-test.sh` forces `--unfused-gdn` and decode runs at about 17 tokens a
   second. The skill's `ensureApp`/`connectCDP` also require the metadata flag,

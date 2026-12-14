@@ -15,9 +15,10 @@
 //   scripts/teacher.mjs finish "<reply>"
 //   scripts/teacher.mjs stop
 //
-// A call file is one mobile_use call plus its reasoning, for example
+// A call file is one act call plus its reasoning, for example
 // {"action":"click","coordinate":[163,718],"thinking":"..."}.
 
+import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
@@ -175,7 +176,7 @@ async function act() {
     call = { ...JSON.parse(callText), thinking: parsed.options.get("thinking") ?? "" };
   }
   if (!call || typeof call.action !== "string") {
-    console.error("A call needs a mobile_use action.");
+    console.error("A call needs an action name.");
     process.exit(2);
   }
   const runMeta = await currentRun();
@@ -183,7 +184,7 @@ async function act() {
     console.error("No teacher run. Run `start` first.");
     process.exit(2);
   }
-  const { client } = await connectCDP();
+  const { client, jsEval } = await connectCDP();
   try {
     const before = await client.send("Agent.getState");
     const beforeCount = (before.steps ?? []).length;
@@ -208,6 +209,11 @@ async function act() {
         2
       )
     );
+    // A call that ends the task ends the run: the record is written here, so an
+    // `act` sequence needs no separate `finish` to be verifiable.
+    if (TERMINAL.has(state.status)) {
+      await finalize(state, state.finalReply ?? "", runMeta, client, jsEval);
+    }
   } finally {
     client.close();
   }
@@ -222,27 +228,22 @@ async function state() {
   }
 }
 
-async function finish() {
-  const reply = parsed.positional.slice(1).join(" ").trim();
-  if (!reply) usage();
-  const runMeta = await currentRun();
-  if (!runMeta?.runDir) {
-    console.error("No teacher run. Run `start` first.");
-    process.exit(2);
+const TERMINAL = new Set(["finished", "stopped", "declined"]);
+
+/// Writes the run's record, its page log and its identity. Both ways of ending
+/// a teacher run come through here: `finish`, and an `act` whose call was itself
+/// the end of the task. A run whose record is missing cannot be verified, and
+/// every verify reads it.
+async function finalize(state, reply, runMeta, client, jsEval) {
+  const runDir = state.trajectoryDirectory || runMeta.runDir;
+  if (existsSync(join(runDir, "record.json"))) {
+    console.log(JSON.stringify({ status: state.status, runDir, finalReply: state.finalReply ?? reply }, null, 2));
+    return;
   }
-  const { client, jsEval } = await connectCDP();
-  try {
-    await client.send("Agent.finishTask", { reply });
-    const state = await waitForState(
-      client,
-      (current) => current.status === "finished" || current.status === "stopped",
-      60_000
-    );
     const browserLog = await dumpBrowserLog(client, jsEval);
     const logText =
       browserLog.map((entry) => JSON.stringify(entry)).join("\n") +
       (browserLog.length ? "\n" : "");
-    const runDir = state.trajectoryDirectory || runMeta.runDir;
     const record = {
       schemaVersion: 1,
       name: runMeta.name,
@@ -287,6 +288,25 @@ async function finish() {
     await writeImmutableJSON(join(runDir, "run-identity.json"), identity);
     await setCurrentRun(completedMeta);
     console.log(JSON.stringify({ status: state.status, runDir, finalReply: state.finalReply }, null, 2));
+}
+
+async function finish() {
+  const reply = parsed.positional.slice(1).join(" ").trim();
+  if (!reply) usage();
+  const runMeta = await currentRun();
+  if (!runMeta?.runDir) {
+    console.error("No teacher run. Run `start` first.");
+    process.exit(2);
+  }
+  const { client, jsEval } = await connectCDP();
+  try {
+    await client.send("Agent.finishTask", { reply });
+    const state = await waitForState(
+      client,
+      (current) => TERMINAL.has(current.status),
+      60_000
+    );
+    await finalize(state, reply, runMeta, client, jsEval);
   } finally {
     client.close();
   }

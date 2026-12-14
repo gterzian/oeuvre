@@ -200,13 +200,16 @@ final class AgentService {
         captureService.setOverlayEnabled(false)
         // One prompt serves demonstrations, training, evaluation and ordinary
         // runs; review runs judge the same behaviour, so they share it.
+        // The declarations travel inside the prompt text, so the function
+        // channel is empty here, at generation and in the trainer alike; the
+        // three would otherwise fingerprint different contracts.
         let prompt: String
         let contract: String
         do {
             prompt = try ScreenPrompt.systemPrompt()
             contract = try ScreenPrompt.fingerprint(
                 prompt: prompt,
-                tools: ScreenCallParser.specs
+                tools: []
             )
         } catch {
             AgentLog.write(

@@ -6,21 +6,31 @@ import XCTest
 final class ScreenContractTests: XCTestCase {
     func testTheSystemPromptLoadsFromItsOwnFile() throws {
         let prompt = try ScreenPrompt.systemPrompt()
-        XCTAssertTrue(prompt.hasPrefix("You operate a graphical user interface."))
+        XCTAssertTrue(prompt.hasPrefix("# Tools"))
+        XCTAssertTrue(prompt.contains("\"name\":\"act\""))
+        XCTAssertFalse(prompt.contains("\"name\":\"terminate\""))
+        XCTAssertTrue(prompt.contains("You operate a graphical user interface."))
         XCTAssertTrue(prompt.contains("Positions are (x, y), each from\n0 to 999"))
-        XCTAssertTrue(prompt.contains("call exactly one function"))
-        XCTAssertTrue(prompt.contains("record it with critique, then continue the task"))
-        XCTAssertTrue(prompt.contains("call finish with status \"declined\""))
+        XCTAssertTrue(prompt.contains("include exactly one function call"))
+        XCTAssertTrue(prompt.contains("record it with act action \"critique\", then continue the task"))
+        XCTAssertTrue(prompt.contains("call act with action \"finish\" and status \"declined\""))
     }
 
-    func testEveryFunctionIsDeclaredOnce() throws {
+    func testTheOneFunctionNamesEveryActionOnce() throws {
         let names = ScreenCallParser.specs.compactMap { spec in
             (spec["function"] as? [String: any Sendable])?["name"] as? String
         }
-        XCTAssertEqual(names.count, 10)
-        XCTAssertEqual(Set(names).count, names.count)
+        XCTAssertEqual(names, ["act"])
+        let parameters = (ScreenCallParser.specs.first?["function"]
+            as? [String: any Sendable])?["parameters"] as? [String: any Sendable]
+        let properties = parameters?["properties"] as? [String: any Sendable]
+        let action = properties?["action"] as? [String: any Sendable]
         XCTAssertEqual(
-            Set(names),
+            action?["enum"] as? [String],
+            ScreenAction.allCases.map(\.rawValue)
+        )
+        XCTAssertEqual(
+            ScreenAction.allCases.map(\.rawValue),
             [
                 "click", "hold", "drag", "scroll", "type",
                 "press", "back", "wait", "critique", "finish",

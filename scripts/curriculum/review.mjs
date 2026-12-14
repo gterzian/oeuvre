@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Ask the model to complete a page task while reviewing the page's clarity.
 //
-// The review run uses the same mobile_use contract as a task run, plus the
-// design-review instruction. If the model finds the page unclear it calls
-// mobile_use action=critique and the run ends `reviewed`; that is a completed
-// review, not a failed task. The critique is written to the environment's
-// review.json and printed for the coding agent that wrote the page.
+// The review run uses the same act contract as a task run. When the model
+// finds the page unclear it records a critique and declines the task; that
+// ends the run `declined` and is a completed review, not a failed task. The
+// final reply is written to the environment's review.json and printed for the
+// coding agent that wrote the page.
 //
 // Usage:
 //   node scripts/curriculum/review.mjs <environment> [--task "<task>"]
@@ -228,7 +228,10 @@ async function main() {
     let verdict = "failed";
     let critique = "";
     let verify = null;
-    if (state.status === "reviewed") {
+    // A declined finish is the model reporting a page problem: a request to
+    // the coding agent, not a failed run. A completed run is judged by the
+    // page's own checks, which is what makes the page training-eligible.
+    if (state.status === "declined") {
       verdict = "revise";
       critique = state.finalReply ?? "";
     } else if (state.status === "finished") {

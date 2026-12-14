@@ -5,7 +5,7 @@ field, one checkbox and a submit button. Its app log records a `submitted`
 entry with the typed name and the checkbox state.
 
 `accept-terms/` is the mobile-protocol reference: one checkbox and one submit
-button, run with `mobile_use` in 999-point screen coordinates. Its `README.md`
+button, run with `act` in 999-point screen coordinates. Its `README.md`
 records the exact task sentence and the episode that completed it. The desktop
 examples below use the grid-and-pointer protocol and do not apply to a mobile
 run.

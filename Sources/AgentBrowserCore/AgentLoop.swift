@@ -222,7 +222,7 @@ final class AgentLoop: @unchecked Sendable {
                     try await runtime.promptTokenCount(
                         systemPrompt: record.systemPrompt,
                         history: ModelRuntime.PromptHistory(messages),
-                        tools: ScreenCallParser.specs
+                        tools: []
                     )
                 }
             } catch {
@@ -245,7 +245,7 @@ final class AgentLoop: @unchecked Sendable {
                 reply = try await runtime.generate(
                     systemPrompt: record.systemPrompt,
                     history: window.messages,
-                    tools: ScreenCallParser.specs,
+                    tools: [],
                     thinking: retriedWithoutThinking ? false : nil
                 )
                 // Decode rate is what the snapshot's weights cost per token; the
@@ -372,11 +372,11 @@ final class AgentLoop: @unchecked Sendable {
                 conversation.update { $0.turnCount = ($0.turnCount ?? 0) + 1 }
                 let arguments = batch.arguments.mapValues { JSONValue.from($0) }
                 let call = ToolCall(
-                    function: .init(name: "mobile_use", arguments: arguments),
+                    function: .init(name: "act", arguments: arguments),
                     id: "teacher-\(step)"
                 )
-                // The mobile prompt asks for `Thought:` in the assistant text
-                // before the call, not a separate reasoning block.
+                // The prompt asks for `Thought:` in the assistant text before
+                // the call, not a separate reasoning block.
                 let content = batch.thinking.isEmpty
                     ? ""
                     : "Thought: " + batch.thinking.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -385,7 +385,7 @@ final class AgentLoop: @unchecked Sendable {
                         role: "assistant",
                         content: content,
                         toolCalls: [
-                            StoredToolCall(name: "mobile_use", arguments: arguments, id: call.id)
+                            StoredToolCall(name: "act", arguments: arguments, id: call.id)
                         ],
                         step: step
                     )
@@ -1303,13 +1303,11 @@ final class AgentLoop: @unchecked Sendable {
 
     private func summary(of call: ToolCall) -> String {
         let arguments = call.function.arguments.mapValues { $0.anyValue }
-        switch call.function.name {
-        case "mobile_use":
+        if call.function.name == "act" {
             let action = arguments["action"] as? String ?? "?"
-            return "mobile_use \(action)"
-        default:
-            return call.function.name
+            return "act \(action)"
         }
+        return call.function.name
     }
 
     private func actionFingerprint(_ arguments: [String: Any]) -> String {

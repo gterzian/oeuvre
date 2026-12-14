@@ -3,7 +3,7 @@
 //
 // The oracle knows which controls the generator placed and where they are, so
 // it can click their visible centres and type their expected values. Every
-// action goes through the app's `Agent.act` domain as a `mobile_use` call, so
+// action goes through the app's `Agent.act` domain as a `act` call, so
 // the run records the same screenshots, result lines and conversation a model
 // turn would produce.
 //
@@ -136,7 +136,7 @@ function think(spec, control, state, action) {
 export function nextAction(spec, state, attempts = {}) {
   if (state.done) {
     return {
-      kind: "terminate",
+      kind: "finish",
       status: "success",
       thinking: `The page shows ${state.result}, so the task is complete.`,
     };
@@ -153,7 +153,7 @@ export function nextAction(spec, state, attempts = {}) {
       && current.rect.y + current.rect.height <= state.viewport.height;
   };
   const scroll = (control) => ({
-    kind: "swipe",
+    kind: "drag",
     control,
     coordinate: [Math.round(state.viewport.width / 2), Math.round(state.viewport.height * 0.82)],
     coordinate2: [Math.round(state.viewport.width / 2), Math.round(state.viewport.height * 0.2)],
@@ -328,12 +328,12 @@ async function main() {
       const before = await client.send("Agent.getState");
       const beforeCount = (before.steps ?? []).length;
       const call = { action: action.kind, thinking: action.thinking };
-      if (action.kind === "click" || action.kind === "swipe") {
+      if (action.kind === "click" || action.kind === "drag") {
         call.coordinate = action.coordinate;
       }
-      if (action.kind === "swipe") call.coordinate2 = action.coordinate2;
+      if (action.kind === "drag") call.coordinate2 = action.coordinate2;
       if (action.kind === "type") call.text = action.text;
-      if (action.kind === "terminate") call.status = action.status;
+      if (action.kind === "finish") call.status = action.status;
       if (action.control && (action.kind === "click" || action.kind === "type")) {
         attempts[action.control.id] = (attempts[action.control.id] ?? 0) + 1;
       }
@@ -347,7 +347,7 @@ async function main() {
         180_000
       );
       if (after.status === "finished" || after.status === "stopped") {
-        if (action.kind !== "terminate") {
+        if (action.kind !== "finish") {
           throw new Error(`the run stopped before the oracle finished: ${after.finalReply}`);
         }
         break;
